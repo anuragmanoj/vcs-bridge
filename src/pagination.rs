@@ -15,13 +15,12 @@ pub struct PageLinks {
 ///
 /// Rejects non-HTTPS schemes, userinfo (`@`), whitespace/control bytes, and empty hosts.
 pub fn extract_https_origin(url: &str) -> BridgeResult<String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+    if url.is_empty() || !url.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(BridgeError::InvalidLinkHeader(
             "URL contains invalid or control characters".to_string(),
         ));
     }
-    let rest = trimmed.strip_prefix("https://").ok_or_else(|| {
+    let rest = url.strip_prefix("https://").ok_or_else(|| {
         BridgeError::InvalidLinkHeader("only https:// URLs are permitted".to_string())
     })?;
 
@@ -312,6 +311,15 @@ mod tests {
         let userinfo_hdr = "<https://api.github.com@evil.example.com/p2>; rel=\"next\"";
         assert!(matches!(
             parse_link_header(userinfo_hdr, "https://api.github.com"),
+            Err(BridgeError::InvalidLinkHeader(_))
+        ));
+
+        assert!(matches!(
+            extract_https_origin(" https://api.github.com/issues"),
+            Err(BridgeError::InvalidLinkHeader(_))
+        ));
+        assert!(matches!(
+            extract_https_origin("https://api.github.com/issues\n"),
             Err(BridgeError::InvalidLinkHeader(_))
         ));
     }

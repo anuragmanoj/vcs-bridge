@@ -36,11 +36,11 @@ pub struct EtagCacheStats {
 impl EtagCacheStats {
     /// Returns the fraction of lookups resolved via `304 Not Modified` in `[0.0, 1.0]`.
     pub fn hit_ratio(&self) -> f64 {
-        let total = self.hits_304 + self.misses;
-        if total == 0 {
+        let total = self.hits_304 as f64 + self.misses as f64;
+        if total == 0.0 {
             0.0
         } else {
-            self.hits_304 as f64 / total as f64
+            self.hits_304 as f64 / total
         }
     }
 }
@@ -104,11 +104,18 @@ impl EtagCache {
     ) -> BridgeResult<CacheOutcome> {
         if status == 304 {
             if let Some(existing) = self.entries.get_mut(key) {
-                if let Some(new_etag) = etag {
-                    existing.etag = Some(new_etag);
+                if let (Some(curr_etag), Some(resp_etag)) = (&existing.etag, &etag) {
+                    if curr_etag != resp_etag {
+                        return Err(BridgeError::ProviderError(format!(
+                            "stale 304 ETag mismatch for key '{key}'"
+                        )));
+                    }
                 }
-                if let Some(new_lm) = last_modified {
-                    existing.last_modified = Some(new_lm);
+                if existing.etag.is_none() {
+                    existing.etag = etag;
+                }
+                if existing.last_modified.is_none() {
+                    existing.last_modified = last_modified;
                 }
                 let cached_body = existing.body.clone();
                 self.touch_key(key);
@@ -125,7 +132,7 @@ impl EtagCache {
 
         self.misses += 1;
         let has_validator = etag.is_some() || last_modified.is_some();
-        if !(200..300).contains(&status) || !has_validator || body.len() > self.max_total_bytes {
+        if status != 200 || !has_validator || body.len() > self.max_total_bytes {
             return Ok(CacheOutcome::Bypassed { body });
         }
 
@@ -266,5 +273,56 @@ mod tests {
             .unwrap();
         assert!(matches!(bypass, CacheOutcome::Bypassed { .. }));
         assert!(cache.get("k3").is_some());
+    }
+
+    #[test]
+    fn etag_cache_bypasses_206_rejects_stale_304_and_avoids_ratio_overflow() {
+        let mut cache = EtagCache::new(4, 1024).unwrap();
+        cache
+            .handle_response(
+                "/file",
+                200,
+                Some("\"v1\"".into()),
+                None,
+                b"complete-body".to_vec(),
+            )
+            .unwrap();
+
+        let partial = cache
+            .handle_response(
+                "/file",
+                206,
+                Some("\"v2\"".into()),
+                None,
+                b"partial".to_vec(),
+            )
+            .unwrap();
+        assert!(matches!(partial, CacheOutcome::Bypassed { .. }));
+
+        // Mismatched ETag on 304 is rejected rather than overwriting validators.
+        assert!(cache
+            .handle_response("/file", 304, Some("\"stale\"".into()), None, Vec::new())
+            .is_err());
+
+        // Matching 304 still returns the full 200 body.
+        let hit = cache
+            .handle_response("/file", 304, Some("\"v1\"".into()), None, Vec::new())
+            .unwrap();
+        assert_eq!(
+            hit,
+            CacheOutcome::NotModifiedHit {
+                body: b"complete-body".to_vec(),
+                quota_saved: true,
+            }
+        );
+
+        let extreme = EtagCacheStats {
+            entries: 1,
+            total_bytes: 1,
+            hits_304: u64::MAX,
+            misses: u64::MAX,
+            evictions: 0,
+        };
+        assert!((extreme.hit_ratio() - 0.5).abs() < 1e-6);
     }
 }
