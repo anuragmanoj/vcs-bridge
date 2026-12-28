@@ -6,6 +6,7 @@ use std::env;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use vcs_bridge::app::{AppManifestSpec, JwtClaims, PermissionPreset, JWT_MAX_LIFETIME_SECS};
 use vcs_bridge::crypto::{hmac_sha256, sign_github_webhook, verify_github_webhook};
 use vcs_bridge::etag::{CacheOutcome, EtagCache};
 use vcs_bridge::json::JsonValue;
@@ -17,7 +18,9 @@ use vcs_bridge::ratelimit::{
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: vcs-bridge <verify-webhook|parse-link|plan-request|bench> [flags]");
+        eprintln!(
+            "usage: vcs-bridge <verify-webhook|parse-link|plan-request|app-manifest|jwt-claims|bench> [flags]"
+        );
         return ExitCode::from(2);
     }
 
@@ -25,6 +28,8 @@ fn main() -> ExitCode {
         "verify-webhook" => cmd_verify_webhook(&args[1..]),
         "parse-link" => cmd_parse_link(&args[1..]),
         "plan-request" => cmd_plan_request(&args[1..]),
+        "app-manifest" => cmd_app_manifest(&args[1..]),
+        "jwt-claims" => cmd_jwt_claims(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
         other => {
             eprintln!("unknown subcommand: {other}");
@@ -164,6 +169,96 @@ fn cmd_plan_request(args: &[String]) -> ExitCode {
     }
     println!("{}", JsonValue::Object(map).to_json_string());
     ExitCode::SUCCESS
+}
+
+fn cmd_app_manifest(args: &[String]) -> ExitCode {
+    let Some(name) = flag_value(args, "--name") else {
+        eprintln!("missing --name");
+        return ExitCode::from(2);
+    };
+    let Some(url) = flag_value(args, "--url") else {
+        eprintln!("missing --url");
+        return ExitCode::from(2);
+    };
+    let Some(hook_url) = flag_value(args, "--hook-url") else {
+        eprintln!("missing --hook-url");
+        return ExitCode::from(2);
+    };
+    let preset_raw = flag_value(args, "--preset").unwrap_or("read-only");
+    let preset = match PermissionPreset::parse(preset_raw) {
+        Ok(p) => p,
+        Err(err) => {
+            let mut map = BTreeMap::new();
+            map.insert("ok".to_string(), JsonValue::Bool(false));
+            map.insert("error".to_string(), JsonValue::Str(err.to_string()));
+            println!("{}", JsonValue::Object(map).to_json_string());
+            return ExitCode::from(1);
+        }
+    };
+    let spec = AppManifestSpec {
+        name: name.to_string(),
+        url: url.to_string(),
+        hook_url: hook_url.to_string(),
+        redirect_url: flag_value(args, "--redirect-url").map(ToString::to_string),
+        public: args.iter().any(|a| a == "--public"),
+        preset,
+    };
+    match spec.to_json_string() {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let mut map = BTreeMap::new();
+            map.insert("ok".to_string(), JsonValue::Bool(false));
+            map.insert("error".to_string(), JsonValue::Str(err.to_string()));
+            println!("{}", JsonValue::Object(map).to_json_string());
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_jwt_claims(args: &[String]) -> ExitCode {
+    let Some(app_id) = flag_value(args, "--app-id") else {
+        eprintln!("missing --app-id");
+        return ExitCode::from(2);
+    };
+    let Some(now_epoch_secs) = flag_value(args, "--now").and_then(|s| s.parse::<u64>().ok()) else {
+        eprintln!("missing or invalid --now");
+        return ExitCode::from(2);
+    };
+    let lifetime_secs = match flag_value(args, "--lifetime") {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("invalid --lifetime");
+                return ExitCode::from(2);
+            }
+        },
+        None => JWT_MAX_LIFETIME_SECS,
+    };
+
+    let mut map = BTreeMap::new();
+    match JwtClaims::for_now(app_id, now_epoch_secs, lifetime_secs) {
+        Ok(claims) => {
+            map.insert("ok".to_string(), JsonValue::Bool(true));
+            map.insert("iss".to_string(), JsonValue::Str(claims.iss().to_string()));
+            map.insert("iat".to_string(), JsonValue::Int(claims.iat() as i64));
+            map.insert("exp".to_string(), JsonValue::Int(claims.exp() as i64));
+            map.insert(
+                "signing_input".to_string(),
+                JsonValue::Str(claims.signing_input()),
+            );
+            println!("{}", JsonValue::Object(map).to_json_string());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            map.insert("ok".to_string(), JsonValue::Bool(false));
+            map.insert("error".to_string(), JsonValue::Str(err.to_string()));
+            println!("{}", JsonValue::Object(map).to_json_string());
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn cmd_bench(args: &[String]) -> ExitCode {

@@ -6,12 +6,16 @@ tokens, fail-closed owner policies, and offline mock transport for testing.
 """
 from __future__ import annotations
 
+import base64
 import json
+import os
 import re
+import subprocess
+import tempfile
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 GITHUB_API_VERSION = "2022-11-28"
 DEFAULT_API_ORIGIN = "https://api.github.com"
@@ -154,7 +158,7 @@ class GitHubRestClient:
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {self._token.expose()}",
             "X-GitHub-Api-Version": GITHUB_API_VERSION,
-            "User-Agent": "vcs-bridge/0.1",
+            "User-Agent": "vcs-bridge/0.2",
         }
         cached = self._etag_cache.get(url)
         if cached:
@@ -178,3 +182,127 @@ class GitHubRestClient:
                 self._etag_cache.pop(url, None)
             return parsed
         raise BridgeTransportError(f"unexpected HTTP status {resp.status} for {owner}/{repo}")
+
+
+def base64url_encode(data: bytes) -> str:
+    """RFC 4648 section 5 base64url encoder without padding."""
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def assemble_jwt(signing_input: str, signer: Callable[[bytes], bytes]) -> str:
+    """Signs a validated `header.payload` signing input using an injectable signer."""
+    parts = signing_input.split(".")
+    if len(parts) != 2 or not all(parts) or not signing_input.isascii():
+        raise BridgeTransportError("invalid JWT signing input")
+    sig = signer(signing_input.encode("ascii"))
+    if not sig:
+        raise BridgeTransportError("JWT signer returned empty signature")
+    return f"{signing_input}.{base64url_encode(sig)}"
+
+
+def sign_rs256_openssl(
+    signing_input: str,
+    private_key_pem: bytes,
+    openssl_bin: str = "openssl",
+) -> str:
+    """Signs a GitHub App JWT signing input with RS256 via the system OpenSSL CLI."""
+    if not private_key_pem:
+        raise BridgeTransportError("private_key_pem must be non-empty")
+
+    def _openssl_sign(payload: bytes) -> bytes:
+        fd, key_path = tempfile.mkstemp(prefix="vcs-bridge-key-", suffix=".pem")
+        try:
+            os.chmod(key_path, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(private_key_pem)
+            proc = subprocess.run(
+                [openssl_bin, "dgst", "-sha256", "-sign", key_path],
+                input=payload,
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode != 0 or not proc.stdout:
+                err = proc.stderr.decode("utf-8", errors="replace").strip()
+                raise BridgeTransportError(f"openssl RS256 signing failed: {err}")
+            return proc.stdout
+        finally:
+            try:
+                os.unlink(key_path)
+            except OSError:
+                pass
+
+    return assemble_jwt(signing_input, _openssl_sign)
+
+
+def token_needs_refresh(
+    expires_at_epoch_secs: int,
+    now_epoch_secs: int,
+    refresh_margin_secs: int = 120,
+) -> bool:
+    """Returns True when an installation token is expired or inside the refresh margin."""
+    return now_epoch_secs >= max(0, expires_at_epoch_secs - refresh_margin_secs)
+
+
+class InstallationTokenCache:
+    """Expiry-aware installation token cache guarded by a fail-closed OwnerPolicy."""
+
+    def __init__(
+        self,
+        policy: OwnerPolicy,
+        max_entries: int = 64,
+        refresh_margin_secs: int = 120,
+    ) -> None:
+        if max_entries <= 0:
+            raise BridgeTransportError("max_entries must be > 0")
+        self._policy = policy
+        self._max_entries = max_entries
+        self._refresh_margin_secs = refresh_margin_secs
+        self._entries: dict[int, tuple[str, RedactedToken, int]] = {}
+
+    def put(
+        self,
+        installation_id: int,
+        owner: str,
+        token: RedactedToken,
+        expires_at_epoch_secs: int,
+        now_epoch_secs: int,
+    ) -> None:
+        if installation_id <= 0:
+            raise BridgeTransportError("installation_id must be > 0")
+        self._policy.check_owner(owner)
+        if token_needs_refresh(expires_at_epoch_secs, now_epoch_secs, self._refresh_margin_secs):
+            raise BridgeTransportError("installation token is expired or within refresh margin")
+        self.evict_stale(now_epoch_secs)
+        if installation_id not in self._entries and len(self._entries) >= self._max_entries:
+            oldest = next(iter(self._entries))
+            del self._entries[oldest]
+        self._entries[installation_id] = (owner.strip().lower(), token, expires_at_epoch_secs)
+
+    def get(
+        self,
+        installation_id: int,
+        owner: str,
+        now_epoch_secs: int,
+    ) -> RedactedToken | None:
+        self._policy.check_owner(owner)
+        entry = self._entries.get(installation_id)
+        if entry is None:
+            return None
+        stored_owner, token, expires_at = entry
+        if stored_owner != owner.strip().lower():
+            raise BridgeTransportError(f"installation owner mismatch for '{owner}'")
+        if token_needs_refresh(expires_at, now_epoch_secs, self._refresh_margin_secs):
+            del self._entries[installation_id]
+            return None
+        return token
+
+    def evict_stale(self, now_epoch_secs: int) -> int:
+        stale = [
+            inst_id
+            for inst_id, (_, _, exp) in self._entries.items()
+            if token_needs_refresh(exp, now_epoch_secs, self._refresh_margin_secs)
+        ]
+        for inst_id in stale:
+            del self._entries[inst_id]
+        return len(stale)
+
