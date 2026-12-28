@@ -50,7 +50,10 @@ impl fmt::Display for BridgeError {
             Self::ReplayDetected(id) => write!(f, "duplicate webhook delivery detected: {id}"),
             Self::InvalidLinkHeader(msg) => write!(f, "invalid Link header: {msg}"),
             Self::CrossOriginLink { expected, actual } => {
-                write!(f, "cross-origin Link rejected: expected '{expected}', got '{actual}'")
+                write!(
+                    f,
+                    "cross-origin Link rejected: expected '{expected}', got '{actual}'"
+                )
             }
             Self::PaginationLimitExceeded(cap) => {
                 write!(f, "pagination exceeded maximum page cap of {cap}")

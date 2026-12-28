@@ -74,7 +74,10 @@ fn validate_owner(owner: &str) -> BridgeResult<()> {
             "owner cannot start/end with '-' or contain '--'".to_string(),
         ));
     }
-    if !owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+    if !owner
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
         return Err(BridgeError::InvalidRepoId(
             "owner may only contain ASCII alphanumeric characters and '-'".to_string(),
         ));
@@ -119,7 +122,9 @@ impl RedactedToken {
     pub fn new(raw: impl Into<String>) -> BridgeResult<Self> {
         let secret = raw.into();
         if secret.trim().is_empty() {
-            return Err(BridgeError::InvalidToken("token cannot be empty".to_string()));
+            return Err(BridgeError::InvalidToken(
+                "token cannot be empty".to_string(),
+            ));
         }
         if secret.bytes().any(|b| b < 0x21 || b == 0x7f) {
             return Err(BridgeError::InvalidToken(
@@ -261,7 +266,9 @@ impl IssueSpec {
     /// Validates required fields before dispatch.
     pub fn validate(&self) -> BridgeResult<()> {
         if self.title.trim().is_empty() {
-            return Err(BridgeError::InvalidSpec("issue title cannot be empty".to_string()));
+            return Err(BridgeError::InvalidSpec(
+                "issue title cannot be empty".to_string(),
+            ));
         }
         Ok(())
     }
@@ -290,7 +297,9 @@ impl PullRequestSpec {
     /// Validates required pull request fields.
     pub fn validate(&self) -> BridgeResult<()> {
         if self.title.trim().is_empty() {
-            return Err(BridgeError::InvalidSpec("pull request title cannot be empty".to_string()));
+            return Err(BridgeError::InvalidSpec(
+                "pull request title cannot be empty".to_string(),
+            ));
         }
         if self.head.trim().is_empty() || self.base.trim().is_empty() {
             return Err(BridgeError::InvalidSpec(
@@ -416,7 +425,9 @@ mod tests {
 
     impl MockProvider {
         fn new() -> Self {
-            Self { calls: Cell::new(0) }
+            Self {
+                calls: Cell::new(0),
+            }
         }
     }
 
@@ -481,11 +492,22 @@ mod tests {
 
     #[test]
     fn redacted_token_rejects_empty_and_control_chars() {
-        assert!(matches!(RedactedToken::new(""), Err(BridgeError::InvalidToken(_))));
-        assert!(matches!(RedactedToken::new("   "), Err(BridgeError::InvalidToken(_))));
-        assert!(matches!(RedactedToken::new("abc
-def"), Err(BridgeError::InvalidToken(_))));
-        assert!(matches!(RedactedToken::new("abc def"), Err(BridgeError::InvalidToken(_))));
+        assert!(matches!(
+            RedactedToken::new(""),
+            Err(BridgeError::InvalidToken(_))
+        ));
+        assert!(matches!(
+            RedactedToken::new("   "),
+            Err(BridgeError::InvalidToken(_))
+        ));
+        assert!(matches!(
+            RedactedToken::new("abc\r\ndef"),
+            Err(BridgeError::InvalidToken(_))
+        ));
+        assert!(matches!(
+            RedactedToken::new("abc def"),
+            Err(BridgeError::InvalidToken(_))
+        ));
     }
 
     #[test]
@@ -530,8 +552,14 @@ def"), Err(BridgeError::InvalidToken(_))));
         let unknown_repo = RepoId::parse("other/repo").unwrap();
 
         assert!(policy.check_repo(&ok_repo).is_ok());
-        assert!(matches!(policy.check_repo(&denied_repo), Err(BridgeError::OwnerDenied { .. })));
-        assert!(matches!(policy.check_repo(&unknown_repo), Err(BridgeError::OwnerDenied { .. })));
+        assert!(matches!(
+            policy.check_repo(&denied_repo),
+            Err(BridgeError::OwnerDenied { .. })
+        ));
+        assert!(matches!(
+            policy.check_repo(&unknown_repo),
+            Err(BridgeError::OwnerDenied { .. })
+        ));
     }
 
     #[test]
