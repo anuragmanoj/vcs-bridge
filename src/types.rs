@@ -126,7 +126,7 @@ impl RedactedToken {
                 "token cannot be empty".to_string(),
             ));
         }
-        if secret.bytes().any(|b| b < 0x21 || b == 0x7f) {
+        if !secret.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(BridgeError::InvalidToken(
                 "token cannot contain whitespace or control characters".to_string(),
             ));
@@ -506,6 +506,14 @@ mod tests {
         ));
         assert!(matches!(
             RedactedToken::new("abc def"),
+            Err(BridgeError::InvalidToken(_))
+        ));
+        assert!(matches!(
+            RedactedToken::new("a\u{00A0}b"),
+            Err(BridgeError::InvalidToken(_))
+        ));
+        assert!(matches!(
+            RedactedToken::new("a\u{0085}b"),
             Err(BridgeError::InvalidToken(_))
         ));
     }
