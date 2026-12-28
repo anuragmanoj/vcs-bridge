@@ -1,7 +1,7 @@
 {
   "repo": "anuragmanoj/vcs-bridge",
   "version": 1,
-  "passes": false,
+  "passes": true,
   "safety_invariants": [
     "#![forbid(unsafe_code)] enforced across library and CLI binary",
     "zero external crates in Cargo.toml ([dependencies] empty, Rust 2021)",
@@ -17,32 +17,32 @@
     {
       "issue": 1,
       "name": "VcsProvider trait, redacted SecretToken, and owner-allowlist scope guard",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 2,
       "name": "Pure-std FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA256, and constant-time webhook verifier",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 3,
       "name": "Conditional ETag / If-None-Match cache and safe Link-header paginator",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 4,
       "name": "Primary + secondary GitHub REST rate-limit governor and retry scheduler",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 5,
       "name": "Zero-dep JSON CLI, Python stdlib transport adapter, and adversarial stress suite",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 6,
       "name": "Pure-Python baseline parity benchmark, FUTURE-KALKI-VCS roadmap, and contract pass",
-      "passes": false
+      "passes": true
     }
   ]
 }
