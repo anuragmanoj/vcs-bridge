@@ -327,63 +327,106 @@ pub fn verify_github_webhook(
 }
 
 /// Formats a GitHub `X-Hub-Signature-256` header value for `secret` and `body`.
-pub fn sign_github_webhook(secret: &[u8], body: &[u8]) -> String {
-    format!("sha256={}", hex_encode(&hmac_sha256(secret, body)))
+pub fn sign_github_webhook(secret: &[u8], body: &[u8]) -> BridgeResult<String> {
+    if secret.is_empty() {
+        return Err(BridgeError::InvalidSignature(
+            "webhook secret cannot be empty".to_string(),
+        ));
+    }
+    Ok(format!("sha256={}", hex_encode(&hmac_sha256(secret, body))))
 }
 
-/// Bounded FIFO delivery-ID replay cache preventing duplicate webhook processing.
+/// Bounded FIFO replay cache tracking both delivery IDs and verified HMAC digests.
 #[derive(Debug, Clone)]
 pub struct ReplayCache {
     max_entries: usize,
-    order: VecDeque<String>,
-    seen: HashSet<String>,
+    order: VecDeque<(String, Option<[u8; 32]>)>,
+    seen_ids: HashSet<String>,
+    seen_digests: HashSet<[u8; 32]>,
 }
 
 impl ReplayCache {
-    /// Creates a replay cache holding at most `max_entries` recent delivery IDs.
-    pub fn new(max_entries: usize) -> Self {
-        Self {
-            max_entries: max_entries.max(1),
-            order: VecDeque::new(),
-            seen: HashSet::new(),
+    /// Creates a replay cache holding at most `max_entries` recent entries.
+    pub fn new(max_entries: usize) -> BridgeResult<Self> {
+        if max_entries == 0 {
+            return Err(BridgeError::InvalidSpec(
+                "replay cache capacity must be greater than zero".to_string(),
+            ));
         }
+        Ok(Self {
+            max_entries,
+            order: VecDeque::new(),
+            seen_ids: HashSet::new(),
+            seen_digests: HashSet::new(),
+        })
     }
 
     /// Verifies `delivery_id` has not been seen and records it, evicting the oldest
-    /// ID when capacity is reached.
+    /// entry when capacity is reached.
     pub fn check_and_record(&mut self, delivery_id: &str) -> BridgeResult<()> {
+        self.check_and_record_inner(delivery_id, None)
+    }
+
+    /// Verifies neither `delivery_id` nor `digest` has been seen and records both.
+    pub fn check_and_record_with_digest(
+        &mut self,
+        delivery_id: &str,
+        digest: [u8; 32],
+    ) -> BridgeResult<()> {
+        self.check_and_record_inner(delivery_id, Some(digest))
+    }
+
+    fn check_and_record_inner(
+        &mut self,
+        delivery_id: &str,
+        digest: Option<[u8; 32]>,
+    ) -> BridgeResult<()> {
         let trimmed = delivery_id.trim();
         if trimmed.is_empty() {
             return Err(BridgeError::InvalidSignature(
                 "delivery id cannot be empty".to_string(),
             ));
         }
-        if self.seen.contains(trimmed) {
+        if self.seen_ids.contains(trimmed) {
             return Err(BridgeError::ReplayDetected(trimmed.to_string()));
         }
+        if let Some(d) = digest {
+            if self.seen_digests.contains(&d) {
+                return Err(BridgeError::ReplayDetected(format!(
+                    "digest:{}",
+                    hex_encode(&d[..8])
+                )));
+            }
+        }
         if self.order.len() >= self.max_entries {
-            if let Some(evicted) = self.order.pop_front() {
-                self.seen.remove(&evicted);
+            if let Some((evicted_id, evicted_digest)) = self.order.pop_front() {
+                self.seen_ids.remove(&evicted_id);
+                if let Some(d) = evicted_digest {
+                    self.seen_digests.remove(&d);
+                }
             }
         }
         let owned = trimmed.to_string();
-        self.seen.insert(owned.clone());
-        self.order.push_back(owned);
+        self.seen_ids.insert(owned.clone());
+        if let Some(d) = digest {
+            self.seen_digests.insert(d);
+        }
+        self.order.push_back((owned, digest));
         Ok(())
     }
 
-    /// Returns the number of tracked delivery IDs currently in the cache.
+    /// Returns the number of tracked entries currently in the cache.
     pub fn len(&self) -> usize {
-        self.seen.len()
+        self.order.len()
     }
 
-    /// Returns `true` if no delivery IDs are cached.
+    /// Returns `true` if no entries are cached.
     pub fn is_empty(&self) -> bool {
-        self.seen.is_empty()
+        self.order.is_empty()
     }
 }
 
-/// Verifies a GitHub webhook signature and enforces delivery-ID replay protection.
+/// Verifies a GitHub webhook signature and enforces delivery-ID and digest replay protection.
 pub fn verify_github_webhook_with_replay(
     signature_header: &str,
     delivery_id: &str,
@@ -392,7 +435,8 @@ pub fn verify_github_webhook_with_replay(
     replay_cache: &mut ReplayCache,
 ) -> BridgeResult<()> {
     verify_github_webhook(signature_header, secret, body)?;
-    replay_cache.check_and_record(delivery_id)
+    let digest = hmac_sha256(secret, body);
+    replay_cache.check_and_record_with_digest(delivery_id, digest)
 }
 
 #[cfg(test)]
@@ -492,13 +536,21 @@ mod tests {
         let expected_sig =
             "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
 
-        assert_eq!(sign_github_webhook(secret, body), expected_sig);
+        assert_eq!(sign_github_webhook(secret, body).unwrap(), expected_sig);
+        assert!(matches!(
+            sign_github_webhook(b"", body),
+            Err(BridgeError::InvalidSignature(_))
+        ));
+        assert!(matches!(
+            ReplayCache::new(0),
+            Err(BridgeError::InvalidSpec(_))
+        ));
         assert!(verify_github_webhook(expected_sig, secret, body).is_ok());
         assert!(verify_github_webhook(expected_sig, secret, b"tampered").is_err());
         assert!(verify_github_webhook("sha1=deadbeef", secret, body).is_err());
         assert!(verify_github_webhook("sha256=zzzz", secret, body).is_err());
 
-        let mut cache = ReplayCache::new(2);
+        let mut cache = ReplayCache::new(2).unwrap();
         assert!(verify_github_webhook_with_replay(
             expected_sig,
             "delivery-1",
@@ -509,6 +561,17 @@ mod tests {
         .is_ok());
         assert!(matches!(
             verify_github_webhook_with_replay(expected_sig, "delivery-1", secret, body, &mut cache),
+            Err(BridgeError::ReplayDetected(_))
+        ));
+        // Replaying the same signed payload with a forged delivery ID is also rejected.
+        assert!(matches!(
+            verify_github_webhook_with_replay(
+                expected_sig,
+                "forged-delivery-99",
+                secret,
+                body,
+                &mut cache
+            ),
             Err(BridgeError::ReplayDetected(_))
         ));
         assert!(cache.check_and_record("delivery-2").is_ok());
