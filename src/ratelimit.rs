@@ -278,3 +278,128 @@ pub fn deterministic_backoff_ms(attempt: u32, base_ms: u64, max_ms: u64, seed: u
     let jitter = x % (jitter_span + 1);
     exp.saturating_add(jitter).min(max_ms)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_case_insensitive_rate_limit_headers() {
+        let parsed = RateLimitHeaders::parse([
+            ("X-RateLimit-Limit", "5000"),
+            ("x-ratelimit-remaining", "42"),
+            ("X-RateLimit-Reset", "1800000000"),
+            ("Retry-After", "15"),
+        ]);
+        assert_eq!(parsed.limit, Some(5000));
+        assert_eq!(parsed.remaining, Some(42));
+        assert_eq!(parsed.reset_epoch_secs, Some(1_800_000_000));
+        assert_eq!(parsed.retry_after_secs, Some(15));
+    }
+
+    #[test]
+    fn enforces_primary_reserve_floor_and_retry_after() {
+        let mut gov = RateLimitGovernor::new(RateLimitConfig {
+            reserve_floor: 50,
+            ..RateLimitConfig::default()
+        })
+        .unwrap();
+
+        gov.record_response_headers(
+            10_000,
+            RateLimitHeaders {
+                limit: Some(5000),
+                remaining: Some(50),
+                reset_epoch_secs: Some(25),
+                retry_after_secs: None,
+            },
+        );
+
+        assert_eq!(
+            gov.plan_request(HttpMethod::Get, 10_000),
+            ScheduleDecision::Wait {
+                wait_ms: 15_000,
+                reason: WaitReason::PrimaryReserveFloor,
+            }
+        );
+
+        // Once reset passes, request proceeds.
+        assert_eq!(
+            gov.plan_request(HttpMethod::Get, 25_000),
+            ScheduleDecision::Proceed
+        );
+        gov.finish_request();
+
+        // Retry-After takes precedence.
+        gov.record_response_headers(
+            26_000,
+            RateLimitHeaders {
+                retry_after_secs: Some(30),
+                ..RateLimitHeaders::default()
+            },
+        );
+        assert_eq!(
+            gov.plan_request(HttpMethod::Get, 27_000),
+            ScheduleDecision::Wait {
+                wait_ms: 29_000,
+                reason: WaitReason::RetryAfter,
+            }
+        );
+    }
+
+    #[test]
+    fn enforces_secondary_mutation_spacing_and_concurrency_cap() {
+        let mut gov = RateLimitGovernor::new(RateLimitConfig {
+            mutation_spacing_ms: 200, // clamped up to >= 1000 ms
+            max_concurrent: 2,
+            ..RateLimitConfig::default()
+        })
+        .unwrap();
+        assert_eq!(gov.config().mutation_spacing_ms, MIN_MUTATION_SPACING_MS);
+
+        assert_eq!(
+            gov.plan_request(HttpMethod::Post, 5_000),
+            ScheduleDecision::Proceed
+        );
+        assert_eq!(
+            gov.plan_request(HttpMethod::Patch, 5_400),
+            ScheduleDecision::Wait {
+                wait_ms: 600,
+                reason: WaitReason::SecondaryMutationSpacing,
+            }
+        );
+
+        // GET is not blocked by mutation spacing.
+        assert_eq!(
+            gov.plan_request(HttpMethod::Get, 5_400),
+            ScheduleDecision::Proceed
+        );
+        assert_eq!(gov.in_flight(), 2);
+
+        // 3rd concurrent request hits concurrency cap.
+        assert_eq!(
+            gov.plan_request(HttpMethod::Get, 5_450),
+            ScheduleDecision::Wait {
+                wait_ms: 500,
+                reason: WaitReason::ConcurrencyCap,
+            }
+        );
+
+        gov.finish_request();
+        assert_eq!(
+            gov.plan_request(HttpMethod::Delete, 6_000),
+            ScheduleDecision::Proceed
+        );
+    }
+
+    #[test]
+    fn deterministic_backoff_is_repeatable_and_bounded() {
+        let a1 = deterministic_backoff_ms(0, 500, 10_000, 42);
+        let a2 = deterministic_backoff_ms(0, 500, 10_000, 42);
+        assert_eq!(a1, a2);
+        assert!((500..=625).contains(&a1));
+
+        let capped = deterministic_backoff_ms(20, 500, 10_000, 42);
+        assert_eq!(capped, 10_000);
+    }
+}
