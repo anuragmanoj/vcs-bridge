@@ -5,6 +5,7 @@ pub mod crypto;
 pub mod error;
 pub mod etag;
 pub mod pagination;
+pub mod ratelimit;
 pub mod types;
 
 /// Current crate API version string.
