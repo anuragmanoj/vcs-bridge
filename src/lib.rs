@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! Zero-dependency VCS bridge core behind a pluggable `VcsProvider` boundary.
 
+pub mod error;
+
 /// Current crate API version string.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
