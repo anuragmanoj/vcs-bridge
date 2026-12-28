@@ -20,3 +20,10 @@
 - **Summary:** Redact tokens in `Debug` and `Display`, enforce fail-closed owner allowlists/denylists, verify webhook HMAC signatures in constant time with bounded replay protection, and reject non-HTTPS or cross-origin pagination links.
 - **Rationale:** Prevents accidental credential leakage, unauthorized cross-owner mutations, timing side channels, and SSRF/token-exfiltration via malicious `Link` headers.
 - **Alternatives Considered:** Best-effort logging filters or trusting `Link` header URLs verbatim.
+
+## ADR-004: Pure-`std` GitHub App Manifest, JWT Claims, and Installation Token Cache
+- **Status:** Accepted
+- **Date:** 2026-12-28
+- **Summary:** Build RFC 4648 base64url encoding, strict GitHub App JWT claims validation (`iat = now - 60s` clock-skew backdate, `exp - iat <= 600s`), least-privilege HTTPS-only App manifest JSON generation, and a bounded expiry-aware `InstallationTokenCache` (120s proactive refresh margin) in `src/app.rs`, while delegating RS256 private-key signing to an isolated Python OpenSSL subprocess hook.
+- **Rationale:** Keeps the Rust core zero-dependency and `#![forbid(unsafe_code)]`, avoids bundling custom RSA cryptography in `std`, enforces GitHub App lifetime and scope invariants before signing, and prevents mid-request expiry or cross-owner installation token reuse.
+- **Alternatives Considered:** Adding external JWT/RSA crates to `Cargo.toml` or implementing bespoke RSA modular exponentiation in-tree.

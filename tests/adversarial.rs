@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+use vcs_bridge::app::{
+    base64url_encode, AppManifestSpec, InstallationTokenCache, JwtClaims, PermissionPreset,
+    DEFAULT_REFRESH_MARGIN_SECS, JWT_CLOCK_SKEW_SECS, JWT_MAX_LIFETIME_SECS,
+};
 use vcs_bridge::crypto::{
     sign_github_webhook, verify_github_webhook, verify_github_webhook_with_replay, ReplayCache,
 };
@@ -151,4 +155,154 @@ fn enforces_token_redaction_and_fail_closed_owner_guard() {
     assert!(policy
         .check_repo(&RepoId::parse("unlisted/repo").unwrap())
         .is_err());
+}
+
+#[test]
+fn base64url_and_jwt_claims_enforce_strict_github_bounds() {
+    assert_eq!(base64url_encode(b""), "");
+    assert_eq!(base64url_encode(b"f"), "Zg");
+    assert_eq!(base64url_encode(b"fo"), "Zm8");
+    assert_eq!(base64url_encode(b"foo"), "Zm9v");
+    assert_eq!(base64url_encode(&[0xFB, 0xEF, 0xFF]), "--__");
+
+    // Reject > 600s lifetime, 0s lifetime, and exp <= iat.
+    assert!(matches!(
+        JwtClaims::for_now("123456", 1_700_000_000, JWT_MAX_LIFETIME_SECS + 1),
+        Err(BridgeError::InvalidSpec(_))
+    ));
+    assert!(matches!(
+        JwtClaims::for_now("123456", 1_700_000_000, 0),
+        Err(BridgeError::InvalidSpec(_))
+    ));
+    assert!(matches!(
+        JwtClaims::new("123456", 1_000, 1_000),
+        Err(BridgeError::InvalidSpec(_))
+    ));
+    assert!(matches!(
+        JwtClaims::new("123456", 1_000, 1_601),
+        Err(BridgeError::InvalidSpec(_))
+    ));
+
+    // Reject clock-skew underflow and timestamp overflow.
+    assert!(matches!(
+        JwtClaims::for_now("123456", JWT_CLOCK_SKEW_SECS - 1, 300),
+        Err(BridgeError::InvalidSpec(_))
+    ));
+    assert!(matches!(
+        JwtClaims::for_now("123456", u64::MAX, 300),
+        Err(BridgeError::InvalidSpec(_))
+    ));
+    assert!(matches!(
+        JwtClaims::for_now("123456", i64::MAX as u64, 300),
+        Err(BridgeError::InvalidSpec(_))
+    ));
+
+    // Reject invalid issuers.
+    for bad_iss in ["", " ", "123 456", "123\n456", "app\t1"] {
+        assert!(matches!(
+            JwtClaims::for_now(bad_iss, 1_700_000_000, 300),
+            Err(BridgeError::InvalidSpec(_))
+        ));
+    }
+
+    // Valid claims encode deterministic header.payload and assemble compact JWS.
+    let claims = JwtClaims::for_now("424242", 1_700_000_000, 600).unwrap();
+    assert_eq!(claims.iat(), 1_699_999_940);
+    assert_eq!(claims.exp(), 1_700_000_540);
+    assert_eq!(
+        claims.payload_json(),
+        r#"{"exp":1700000540,"iat":1699999940,"iss":"424242"}"#
+    );
+    let signing_input = claims.signing_input();
+    assert_eq!(signing_input.split('.').count(), 2);
+    assert!(!signing_input.contains('='));
+    assert!(claims.assemble_jwt(b"").is_err());
+    let jwt = claims.assemble_jwt(&[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+    assert_eq!(jwt.split('.').count(), 3);
+}
+
+#[test]
+fn app_manifest_enforces_https_only_and_json_escaping() {
+    let valid = AppManifestSpec {
+        name: "vcs \"bridge\" bot".to_string(),
+        url: "https://example.org/vcs-bridge".to_string(),
+        hook_url: "https://hooks.example.org/github".to_string(),
+        redirect_url: Some("https://example.org/callback".to_string()),
+        public: false,
+        preset: PermissionPreset::IssuesAndPrs,
+    };
+    let encoded = valid.to_json_string().unwrap();
+    let parsed = parse_json(&encoded).unwrap();
+    assert!(matches!(parsed, JsonValue::Object(_)));
+    assert!(encoded.contains(r#"\"bridge\""#));
+    assert!(encoded.contains(r#""issues":"write""#));
+    assert!(encoded.contains(r#""pull_requests":"write""#));
+
+    for bad_url in [
+        "http://example.org/hook",
+        "https://user:pass@example.org/hook",
+        "https://:443/hook",
+        "https://example.org/bad path",
+    ] {
+        let mut bad = valid.clone();
+        bad.hook_url = bad_url.to_string();
+        assert!(
+            bad.to_json_string().is_err(),
+            "expected error for {bad_url}"
+        );
+    }
+}
+
+#[test]
+fn installation_token_cache_evicts_expiring_tokens_and_redacts_secrets() {
+    let mut policy = OwnerPolicy::allow_only(["anuragmanoj", "mykalkiai"]);
+    policy.deny("blocked-owner");
+    let mut cache = InstallationTokenCache::with_default_margin(policy, 2).unwrap();
+    assert_eq!(cache.refresh_margin_secs(), DEFAULT_REFRESH_MARGIN_SECS);
+
+    let tok_a = RedactedToken::new("ghs_fake_install_token_alpha_001").unwrap();
+    let tok_b = RedactedToken::new("ghs_fake_install_token_beta_002").unwrap();
+
+    // Reject denied owner and already-within-margin token.
+    assert!(matches!(
+        cache.insert(1, "blocked-owner", tok_a.clone(), 2_000, 1_000),
+        Err(BridgeError::OwnerDenied { .. })
+    ));
+    assert!(matches!(
+        cache.insert(1, "anuragmanoj", tok_a.clone(), 1_120, 1_000),
+        Err(BridgeError::InvalidToken(_))
+    ));
+
+    // Insert fresh token, verify retrieval before margin and eviction at margin boundary.
+    cache
+        .insert(10, "anuragmanoj", tok_a.clone(), 1_500, 1_000)
+        .unwrap();
+    let dbg = format!("{cache:?}");
+    assert!(!dbg.contains("ghs_fake_install_token_alpha_001"));
+    assert!(dbg.contains("[REDACTED]"));
+
+    assert_eq!(cache.get(10, "anuragmanoj", 1_379).unwrap(), Some(tok_a));
+    // Cross-owner lookup for same installation_id is rejected.
+    assert!(matches!(
+        cache.get(10, "mykalkiai", 1_379),
+        Err(BridgeError::OwnerDenied { .. })
+    ));
+    // At 1380 (= 1500 - 120), proactive refresh margin evicts the token.
+    assert_eq!(cache.get(10, "anuragmanoj", 1_380).unwrap(), None);
+    assert!(cache.is_empty());
+
+    // Capacity bound (max_entries = 2) evicts LRU entry.
+    cache
+        .insert(11, "anuragmanoj", tok_b.clone(), 3_000, 1_000)
+        .unwrap();
+    cache
+        .insert(12, "mykalkiai", tok_b.clone(), 3_000, 1_000)
+        .unwrap();
+    let _ = cache.get(11, "anuragmanoj", 1_001).unwrap();
+    cache
+        .insert(13, "anuragmanoj", tok_b.clone(), 3_000, 1_002)
+        .unwrap();
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.get(12, "mykalkiai", 1_003).unwrap(), None);
+    assert_eq!(cache.get(11, "anuragmanoj", 1_003).unwrap(), Some(tok_b));
 }
