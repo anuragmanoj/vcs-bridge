@@ -84,3 +84,197 @@ impl RateLimitHeaders {
         out
     }
 }
+
+/// Configuration for `RateLimitGovernor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimitConfig {
+    /// Minimum remaining primary quota to preserve before waiting for reset.
+    pub reserve_floor: u32,
+    /// Minimum milliseconds between mutating requests (clamped to `>= 1000 ms`).
+    pub mutation_spacing_ms: u64,
+    /// Maximum simultaneous in-flight requests.
+    pub max_concurrent: usize,
+    /// Base delay for deterministic exponential backoff.
+    pub base_backoff_ms: u64,
+    /// Ceiling delay for deterministic exponential backoff.
+    pub max_backoff_ms: u64,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            reserve_floor: 100,
+            mutation_spacing_ms: MIN_MUTATION_SPACING_MS,
+            max_concurrent: 4,
+            base_backoff_ms: 500,
+            max_backoff_ms: 60_000,
+        }
+    }
+}
+
+/// Reason a request must wait before dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitReason {
+    RetryAfter,
+    PrimaryReserveFloor,
+    SecondaryMutationSpacing,
+    ConcurrencyCap,
+}
+
+/// Decision returned by `RateLimitGovernor::plan_request`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleDecision {
+    /// Request may proceed immediately (caller must call `finish_request` on completion).
+    Proceed,
+    /// Request should wait `wait_ms` milliseconds before retrying.
+    Wait { wait_ms: u64, reason: WaitReason },
+}
+
+/// Stateful GitHub REST rate-limit governor tracking primary quota, secondary
+/// mutation spacing, `Retry-After` pauses, and concurrent in-flight slots.
+#[derive(Debug, Clone)]
+pub struct RateLimitGovernor {
+    config: RateLimitConfig,
+    primary_limit: Option<u32>,
+    primary_remaining: Option<u32>,
+    primary_reset_ms: Option<u64>,
+    retry_after_until_ms: u64,
+    last_mutation_ms: Option<u64>,
+    in_flight: usize,
+}
+
+impl RateLimitGovernor {
+    /// Creates a new governor after validating concurrency and spacing bounds.
+    pub fn new(mut config: RateLimitConfig) -> BridgeResult<Self> {
+        if config.max_concurrent == 0 {
+            return Err(BridgeError::InvalidSpec(
+                "max_concurrent must be greater than zero".to_string(),
+            ));
+        }
+        if config.mutation_spacing_ms < MIN_MUTATION_SPACING_MS {
+            config.mutation_spacing_ms = MIN_MUTATION_SPACING_MS;
+        }
+        if config.base_backoff_ms == 0 || config.max_backoff_ms < config.base_backoff_ms {
+            return Err(BridgeError::InvalidSpec(
+                "invalid backoff bounds: require 0 < base_backoff_ms <= max_backoff_ms".to_string(),
+            ));
+        }
+        Ok(Self {
+            config,
+            primary_limit: None,
+            primary_remaining: None,
+            primary_reset_ms: None,
+            retry_after_until_ms: 0,
+            last_mutation_ms: None,
+            in_flight: 0,
+        })
+    }
+
+    /// Evaluates whether a request of `method` can be dispatched at `now_ms`.
+    ///
+    /// When `ScheduleDecision::Proceed` is returned, an in-flight slot is reserved
+    /// (and mutation timestamp recorded for mutating methods).
+    pub fn plan_request(&mut self, method: HttpMethod, now_ms: u64) -> ScheduleDecision {
+        if now_ms < self.retry_after_until_ms {
+            return ScheduleDecision::Wait {
+                wait_ms: self.retry_after_until_ms - now_ms,
+                reason: WaitReason::RetryAfter,
+            };
+        }
+
+        if let (Some(rem), Some(reset_ms)) = (self.primary_remaining, self.primary_reset_ms) {
+            if rem <= self.config.reserve_floor && now_ms < reset_ms {
+                return ScheduleDecision::Wait {
+                    wait_ms: reset_ms - now_ms,
+                    reason: WaitReason::PrimaryReserveFloor,
+                };
+            }
+        }
+
+        if method.is_mutation() {
+            if let Some(last_ms) = self.last_mutation_ms {
+                let earliest = last_ms.saturating_add(self.config.mutation_spacing_ms);
+                if now_ms < earliest {
+                    return ScheduleDecision::Wait {
+                        wait_ms: earliest - now_ms,
+                        reason: WaitReason::SecondaryMutationSpacing,
+                    };
+                }
+            }
+        }
+
+        if self.in_flight >= self.config.max_concurrent {
+            return ScheduleDecision::Wait {
+                wait_ms: self.config.base_backoff_ms,
+                reason: WaitReason::ConcurrencyCap,
+            };
+        }
+
+        self.in_flight += 1;
+        if method.is_mutation() {
+            self.last_mutation_ms = Some(now_ms);
+        }
+        ScheduleDecision::Proceed
+    }
+
+    /// Releases an in-flight request slot.
+    pub fn finish_request(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+
+    /// Updates primary and secondary rate-limit state from response headers.
+    pub fn record_response_headers(&mut self, now_ms: u64, headers: RateLimitHeaders) {
+        if let Some(limit) = headers.limit {
+            self.primary_limit = Some(limit);
+        }
+        if let Some(remaining) = headers.remaining {
+            self.primary_remaining = Some(remaining);
+        }
+        if let Some(reset_secs) = headers.reset_epoch_secs {
+            self.primary_reset_ms = Some(reset_secs.saturating_mul(1_000));
+        }
+        if let Some(retry_secs) = headers.retry_after_secs {
+            let until = now_ms.saturating_add(retry_secs.saturating_mul(1_000));
+            if until > self.retry_after_until_ms {
+                self.retry_after_until_ms = until;
+            }
+        }
+    }
+
+    /// Computes deterministic capped exponential backoff with up to 25% deterministic jitter.
+    pub fn deterministic_backoff_ms(&self, attempt: u32, seed: u64) -> u64 {
+        deterministic_backoff_ms(
+            attempt,
+            self.config.base_backoff_ms,
+            self.config.max_backoff_ms,
+            seed,
+        )
+    }
+
+    /// Returns the number of currently active in-flight requests.
+    pub fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
+    /// Returns the active governor configuration.
+    pub fn config(&self) -> RateLimitConfig {
+        self.config
+    }
+}
+
+/// Deterministic capped exponential backoff (`base * 2^attempt`, capped at `max_ms`,
+/// plus a deterministic `[0, 25%]` jitter derived from `(seed, attempt)`).
+pub fn deterministic_backoff_ms(attempt: u32, base_ms: u64, max_ms: u64, seed: u64) -> u64 {
+    let shift = attempt.min(30);
+    let exp = base_ms.saturating_mul(1u64 << shift).min(max_ms);
+    let jitter_span = exp / 4;
+    if jitter_span == 0 {
+        return exp;
+    }
+    let mut x = seed ^ ((attempt as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    let jitter = x % (jitter_span + 1);
+    exp.saturating_add(jitter).min(max_ms)
+}
