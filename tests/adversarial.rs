@@ -52,6 +52,18 @@ fn rejects_malformed_json_and_depth_bombs() {
 }
 
 #[test]
+fn preserves_finite_float_variants_across_round_trip() {
+    for val in [1.0_f64, -0.0_f64, 1e20_f64] {
+        let encoded = JsonValue::Float(val).to_json_string();
+        let decoded = parse_json(&encoded).unwrap();
+        assert!(
+            matches!(decoded, JsonValue::Float(f) if f == val),
+            "expected Float({val}) from {encoded:?}, got {decoded:?}"
+        );
+    }
+}
+
+#[test]
 fn rejects_cross_origin_scheme_downgrade_and_cycle_links() {
     let origin = "https://api.github.com";
     let attacks = [

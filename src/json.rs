@@ -56,7 +56,7 @@ impl JsonValue {
             }
             Self::Float(f) => {
                 if f.is_finite() {
-                    let _ = write!(out, "{f}");
+                    let _ = write!(out, "{f:?}");
                 } else {
                     out.push_str("null");
                 }

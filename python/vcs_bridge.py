@@ -7,6 +7,7 @@ tokens, fail-closed owner policies, and offline mock transport for testing.
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -15,9 +16,19 @@ from typing import Any, Protocol
 GITHUB_API_VERSION = "2022-11-28"
 DEFAULT_API_ORIGIN = "https://api.github.com"
 
+_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,99}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+
 
 class BridgeTransportError(RuntimeError):
     """Raised on policy violations, invalid tokens, or transport failures."""
+
+
+def _validate_owner_repo(owner: str, repo: str) -> None:
+    if not _OWNER_RE.match(owner):
+        raise BridgeTransportError(f"invalid repository owner segment: '{owner}'")
+    if not _REPO_RE.match(repo) or repo in (".", "..") or ".." in repo:
+        raise BridgeTransportError(f"invalid repository name segment: '{repo}'")
 
 
 class RedactedToken:
@@ -62,18 +73,26 @@ class HttpTransport(Protocol):
     def send(self, method: str, url: str, headers: dict[str, str], body: bytes | None = None) -> HttpResponse: ...
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Blocks automatic HTTP redirects so bearer credentials are never forwarded."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
 class UrllibTransport:
-    """Standard-library HTTPS transport using `urllib.request`."""
+    """Standard-library HTTPS transport using `urllib.request` with redirects disabled."""
 
     def __init__(self, timeout_s: float = 15.0) -> None:
         self._timeout_s = timeout_s
+        self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
     def send(self, method: str, url: str, headers: dict[str, str], body: bytes | None = None) -> HttpResponse:
         if not url.startswith("https://"):
             raise BridgeTransportError("only https:// URLs are permitted")
         req = urllib.request.Request(url=url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:
+            with self._opener.open(req, timeout=self._timeout_s) as resp:
                 return HttpResponse(
                     status=resp.status,
                     headers={k.lower(): v for k, v in resp.headers.items()},
@@ -128,6 +147,7 @@ class GitHubRestClient:
         self.hits_304 = 0
 
     def get_repo_json(self, owner: str, repo: str) -> dict[str, Any]:
+        _validate_owner_repo(owner, repo)
         self._policy.check_owner(owner)
         url = f"{self._origin}/repos/{owner}/{repo}"
         headers = {
@@ -144,9 +164,17 @@ class GitHubRestClient:
         if resp.status == 304 and cached:
             self.hits_304 += 1
             return json.loads(cached[1].decode("utf-8"))
+        if 300 <= resp.status < 400:
+            raise BridgeTransportError(f"redirect status {resp.status} rejected for {owner}/{repo}")
         if resp.status == 200:
+            try:
+                parsed = json.loads(resp.body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise BridgeTransportError(f"malformed JSON response for {owner}/{repo}") from exc
             etag = resp.headers.get("etag")
             if etag:
                 self._etag_cache[url] = (etag, resp.body)
-            return json.loads(resp.body.decode("utf-8"))
+            else:
+                self._etag_cache.pop(url, None)
+            return parsed
         raise BridgeTransportError(f"unexpected HTTP status {resp.status} for {owner}/{repo}")
