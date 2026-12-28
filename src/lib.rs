@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Zero-dependency VCS bridge core behind a pluggable `VcsProvider` boundary.
 
+pub mod crypto;
 pub mod error;
 pub mod types;
 
