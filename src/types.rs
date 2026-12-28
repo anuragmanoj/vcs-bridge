@@ -404,3 +404,161 @@ impl<P: VcsProvider> VcsProvider for ScopedProvider<P> {
         self.inner.create_pull_request(repo, spec)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct MockProvider {
+        calls: Cell<u32>,
+    }
+
+    impl MockProvider {
+        fn new() -> Self {
+            Self { calls: Cell::new(0) }
+        }
+    }
+
+    impl VcsProvider for MockProvider {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                supports_etags: true,
+                supports_webhooks: true,
+                supports_pull_requests: true,
+            }
+        }
+
+        fn get_repo(&self, repo: &RepoId) -> BridgeResult<RepoSummary> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(RepoSummary {
+                id: repo.clone(),
+                default_branch: "main".to_string(),
+                private: true,
+            })
+        }
+
+        fn create_issue(&self, repo: &RepoId, spec: &IssueSpec) -> BridgeResult<IssueRecord> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(IssueRecord {
+                number: 1,
+                title: spec.title.clone(),
+                state: "open".to_string(),
+                url: format!("https://github.com/{repo}/issues/1"),
+            })
+        }
+
+        fn create_pull_request(
+            &self,
+            repo: &RepoId,
+            spec: &PullRequestSpec,
+        ) -> BridgeResult<PullRequestRecord> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(PullRequestRecord {
+                number: 2,
+                title: spec.title.clone(),
+                head: spec.head.clone(),
+                base: spec.base.clone(),
+                state: "open".to_string(),
+                url: format!("https://github.com/{repo}/pull/2"),
+            })
+        }
+    }
+
+    #[test]
+    fn redacted_token_never_leaks_in_debug_or_display() {
+        let tok = RedactedToken::new("ghp_example_secret_value_12345").expect("valid token");
+        assert_eq!(format!("{tok}"), "[REDACTED]");
+        assert_eq!(format!("{tok:?}"), "[REDACTED]");
+        assert_eq!(tok.expose(), "ghp_example_secret_value_12345");
+        assert_eq!(tok.len(), 30);
+        assert!(!tok.is_empty());
+    }
+
+    #[test]
+    fn redacted_token_rejects_empty_and_control_chars() {
+        assert!(matches!(RedactedToken::new(""), Err(BridgeError::InvalidToken(_))));
+        assert!(matches!(RedactedToken::new("   "), Err(BridgeError::InvalidToken(_))));
+        assert!(matches!(RedactedToken::new("abc
+def"), Err(BridgeError::InvalidToken(_))));
+        assert!(matches!(RedactedToken::new("abc def"), Err(BridgeError::InvalidToken(_))));
+    }
+
+    #[test]
+    fn repo_id_validation_rejects_malformed_inputs() {
+        let valid = RepoId::parse("anuragmanoj/vcs-bridge").expect("valid");
+        assert_eq!(valid.owner(), "anuragmanoj");
+        assert_eq!(valid.name(), "vcs-bridge");
+        assert_eq!(valid.to_string(), "anuragmanoj/vcs-bridge");
+
+        for bad in [
+            "noslash",
+            "a/b/c",
+            "/repo",
+            "owner/",
+            "-owner/repo",
+            "owner-/repo",
+            "own--er/repo",
+            "owner/..",
+            "owner/a..b",
+            "owner/bad name",
+        ] {
+            assert!(RepoId::parse(bad).is_err(), "expected error for {bad}");
+        }
+    }
+
+    #[test]
+    fn owner_policy_is_fail_closed_and_denylist_wins() {
+        let empty = OwnerPolicy::fail_closed();
+        assert!(!empty.is_allowed("anuragmanoj"));
+
+        let mut policy = OwnerPolicy::allow_only(["anuragmanoj", "mykalkiai"]);
+        policy.deny("legacy-owner");
+        policy.deny("MyKalkiAI");
+
+        assert!(policy.is_allowed("AnuragManoj"));
+        assert!(!policy.is_allowed("mykalkiai"));
+        assert!(!policy.is_allowed("legacy-owner"));
+        assert!(!policy.is_allowed("unknown"));
+
+        let ok_repo = RepoId::parse("anuragmanoj/vcs-bridge").unwrap();
+        let denied_repo = RepoId::parse("mykalkiai/other").unwrap();
+        let unknown_repo = RepoId::parse("other/repo").unwrap();
+
+        assert!(policy.check_repo(&ok_repo).is_ok());
+        assert!(matches!(policy.check_repo(&denied_repo), Err(BridgeError::OwnerDenied { .. })));
+        assert!(matches!(policy.check_repo(&unknown_repo), Err(BridgeError::OwnerDenied { .. })));
+    }
+
+    #[test]
+    fn scoped_provider_blocks_disallowed_owners_before_calling_inner() {
+        let policy = OwnerPolicy::allow_only(["anuragmanoj"]);
+        let scoped = ScopedProvider::new(MockProvider::new(), policy);
+
+        let blocked = RepoId::parse("blocked-owner/repo").unwrap();
+        assert!(scoped.get_repo(&blocked).is_err());
+        assert_eq!(scoped.inner.calls.get(), 0);
+
+        let allowed = RepoId::parse("anuragmanoj/vcs-bridge").unwrap();
+        let summary = scoped.get_repo(&allowed).unwrap();
+        assert_eq!(summary.default_branch, "main");
+        assert_eq!(scoped.inner.calls.get(), 1);
+
+        let bad_pr = PullRequestSpec {
+            title: "Same branch".to_string(),
+            body: String::new(),
+            head: "main".to_string(),
+            base: "main".to_string(),
+            draft: false,
+        };
+        assert!(matches!(
+            scoped.create_pull_request(&allowed, &bad_pr),
+            Err(BridgeError::InvalidSpec(_))
+        ));
+        assert_eq!(scoped.inner.calls.get(), 1);
+    }
+}
