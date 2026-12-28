@@ -232,7 +232,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
         } else {
             HttpMethod::Get
         };
-        let now_ms = 1_000_000u64 + (i as u64) * 300;
+        let now_ms = 1_000_000u64 + (i as u64) * 150;
         match gov.plan_request(method, now_ms) {
             ScheduleDecision::Proceed => {
                 rl_proceed += 1;
