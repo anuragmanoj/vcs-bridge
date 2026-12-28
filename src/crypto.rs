@@ -258,3 +258,139 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     }
     out
 }
+
+/// Constant-time equality comparison for equal-length byte slices.
+///
+/// Returns `false` immediately if lengths differ, and otherwise accumulates XOR
+/// differences across all bytes without early return.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_sha256_hex(hex_str: &str) -> BridgeResult<[u8; 32]> {
+    let bytes = hex_str.as_bytes();
+    if bytes.len() != 64 {
+        return Err(BridgeError::InvalidSignature(
+            "expected 64 hexadecimal characters after 'sha256='".to_string(),
+        ));
+    }
+    let mut out = [0u8; 32];
+    for (dst, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0.iter()) {
+        let hi = hex_nibble(pair[0])
+            .ok_or_else(|| BridgeError::InvalidSignature("invalid hex character".to_string()))?;
+        let lo = hex_nibble(pair[1])
+            .ok_or_else(|| BridgeError::InvalidSignature("invalid hex character".to_string()))?;
+        *dst = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+/// Verifies a GitHub `X-Hub-Signature-256` header (`"sha256=<64 hex>"`) against
+/// `secret` and `body` using constant-time digest comparison.
+pub fn verify_github_webhook(
+    signature_header: &str,
+    secret: &[u8],
+    body: &[u8],
+) -> BridgeResult<()> {
+    if secret.is_empty() {
+        return Err(BridgeError::InvalidSignature(
+            "webhook secret cannot be empty".to_string(),
+        ));
+    }
+    let hex_part = signature_header.strip_prefix("sha256=").ok_or_else(|| {
+        BridgeError::InvalidSignature("signature must start with 'sha256='".to_string())
+    })?;
+    let provided = decode_sha256_hex(hex_part)?;
+    let expected = hmac_sha256(secret, body);
+    if !ct_eq(&provided, &expected) {
+        return Err(BridgeError::InvalidSignature(
+            "HMAC-SHA256 digest mismatch".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Formats a GitHub `X-Hub-Signature-256` header value for `secret` and `body`.
+pub fn sign_github_webhook(secret: &[u8], body: &[u8]) -> String {
+    format!("sha256={}", hex_encode(&hmac_sha256(secret, body)))
+}
+
+/// Bounded FIFO delivery-ID replay cache preventing duplicate webhook processing.
+#[derive(Debug, Clone)]
+pub struct ReplayCache {
+    max_entries: usize,
+    order: VecDeque<String>,
+    seen: HashSet<String>,
+}
+
+impl ReplayCache {
+    /// Creates a replay cache holding at most `max_entries` recent delivery IDs.
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            order: VecDeque::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    /// Verifies `delivery_id` has not been seen and records it, evicting the oldest
+    /// ID when capacity is reached.
+    pub fn check_and_record(&mut self, delivery_id: &str) -> BridgeResult<()> {
+        let trimmed = delivery_id.trim();
+        if trimmed.is_empty() {
+            return Err(BridgeError::InvalidSignature(
+                "delivery id cannot be empty".to_string(),
+            ));
+        }
+        if self.seen.contains(trimmed) {
+            return Err(BridgeError::ReplayDetected(trimmed.to_string()));
+        }
+        if self.order.len() >= self.max_entries {
+            if let Some(evicted) = self.order.pop_front() {
+                self.seen.remove(&evicted);
+            }
+        }
+        let owned = trimmed.to_string();
+        self.seen.insert(owned.clone());
+        self.order.push_back(owned);
+        Ok(())
+    }
+
+    /// Returns the number of tracked delivery IDs currently in the cache.
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// Returns `true` if no delivery IDs are cached.
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+}
+
+/// Verifies a GitHub webhook signature and enforces delivery-ID replay protection.
+pub fn verify_github_webhook_with_replay(
+    signature_header: &str,
+    delivery_id: &str,
+    secret: &[u8],
+    body: &[u8],
+    replay_cache: &mut ReplayCache,
+) -> BridgeResult<()> {
+    verify_github_webhook(signature_header, secret, body)?;
+    replay_cache.check_and_record(delivery_id)
+}
