@@ -6,6 +6,11 @@ use std::collections::BTreeMap;
 
 use crate::error::{BridgeError, BridgeResult};
 use crate::json::JsonValue;
+use crate::types::{OwnerPolicy, RedactedToken};
+
+/// Default proactive refresh margin before installation token expiry (120 seconds).
+pub const DEFAULT_REFRESH_MARGIN_SECS: u64 = 120;
+const MAX_APP_NAME_LEN: usize = 34;
 
 /// Clock-skew backdate applied to GitHub App JWT `iat` claims (60 seconds).
 pub const JWT_CLOCK_SKEW_SECS: u64 = 60;
@@ -161,4 +166,304 @@ fn validate_iss(iss: &str) -> BridgeResult<()> {
         ));
     }
     Ok(())
+}
+
+/// Fine-grained least-privilege GitHub App permission presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionPreset {
+    ReadOnlyMetadata,
+    IssuesAndPrs,
+    CiChecks,
+    RepoAutomation,
+}
+
+impl PermissionPreset {
+    /// Parses a preset identifier from CLI or config input.
+    pub fn parse(raw: &str) -> BridgeResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read-only" => Ok(Self::ReadOnlyMetadata),
+            "issues-prs" => Ok(Self::IssuesAndPrs),
+            "ci-checks" => Ok(Self::CiChecks),
+            "repo-automation" => Ok(Self::RepoAutomation),
+            other => Err(BridgeError::InvalidSpec(format!(
+                "unknown permission preset '{other}'"
+            ))),
+        }
+    }
+
+    /// Returns the fine-grained `default_permissions` map for this preset.
+    pub fn permissions(self) -> BTreeMap<String, String> {
+        let mut perms = BTreeMap::new();
+        perms.insert("metadata".to_string(), "read".to_string());
+        match self {
+            Self::ReadOnlyMetadata => {}
+            Self::IssuesAndPrs => {
+                perms.insert("issues".to_string(), "write".to_string());
+                perms.insert("pull_requests".to_string(), "write".to_string());
+            }
+            Self::CiChecks => {
+                perms.insert("checks".to_string(), "write".to_string());
+                perms.insert("statuses".to_string(), "write".to_string());
+            }
+            Self::RepoAutomation => {
+                perms.insert("contents".to_string(), "write".to_string());
+                perms.insert("issues".to_string(), "write".to_string());
+                perms.insert("pull_requests".to_string(), "write".to_string());
+                perms.insert("checks".to_string(), "write".to_string());
+            }
+        }
+        perms
+    }
+
+    /// Returns the minimal webhook event subscriptions matching this preset.
+    pub fn default_events(self) -> Vec<&'static str> {
+        match self {
+            Self::ReadOnlyMetadata => Vec::new(),
+            Self::IssuesAndPrs => vec!["issues", "pull_request"],
+            Self::CiChecks => vec!["check_run", "status"],
+            Self::RepoAutomation => vec!["check_run", "issues", "pull_request", "push"],
+        }
+    }
+}
+
+/// Specification for generating a least-privilege GitHub App manifest JSON document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppManifestSpec {
+    pub name: String,
+    pub url: String,
+    pub hook_url: String,
+    pub redirect_url: Option<String>,
+    pub public: bool,
+    pub preset: PermissionPreset,
+}
+
+impl AppManifestSpec {
+    /// Validates all manifest fields and returns canonical escaped JSON.
+    pub fn to_json_string(&self) -> BridgeResult<String> {
+        let trimmed = self.name.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_APP_NAME_LEN {
+            return Err(BridgeError::InvalidSpec(
+                "app name must be 1..=34 characters".to_string(),
+            ));
+        }
+        if self.name.chars().any(char::is_control) {
+            return Err(BridgeError::InvalidSpec(
+                "app name cannot contain control characters".to_string(),
+            ));
+        }
+        validate_https_url(&self.url, "url")?;
+        validate_https_url(&self.hook_url, "hook_url")?;
+        if let Some(ref redirect) = self.redirect_url {
+            validate_https_url(redirect, "redirect_url")?;
+        }
+
+        let mut hook = BTreeMap::new();
+        hook.insert("active".to_string(), JsonValue::Bool(true));
+        hook.insert("url".to_string(), JsonValue::Str(self.hook_url.clone()));
+
+        let perms: BTreeMap<String, JsonValue> = self
+            .preset
+            .permissions()
+            .into_iter()
+            .map(|(k, v)| (k, JsonValue::Str(v)))
+            .collect();
+        let events: Vec<JsonValue> = self
+            .preset
+            .default_events()
+            .into_iter()
+            .map(|e| JsonValue::Str(e.to_string()))
+            .collect();
+
+        let mut root = BTreeMap::new();
+        root.insert("default_events".to_string(), JsonValue::Array(events));
+        root.insert("default_permissions".to_string(), JsonValue::Object(perms));
+        root.insert("hook_attributes".to_string(), JsonValue::Object(hook));
+        root.insert("name".to_string(), JsonValue::Str(trimmed.to_string()));
+        root.insert("public".to_string(), JsonValue::Bool(self.public));
+        if let Some(ref redirect) = self.redirect_url {
+            root.insert("redirect_url".to_string(), JsonValue::Str(redirect.clone()));
+        }
+        root.insert("url".to_string(), JsonValue::Str(self.url.clone()));
+        Ok(JsonValue::Object(root).to_json_string())
+    }
+}
+
+fn validate_https_url(url: &str, field: &str) -> BridgeResult<()> {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err(BridgeError::InvalidSpec(format!(
+            "{field} must use https:// scheme"
+        )));
+    };
+    if !url.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(BridgeError::InvalidSpec(format!(
+            "{field} contains whitespace or non-ASCII control characters"
+        )));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("");
+    if host.is_empty() || authority.contains('@') {
+        return Err(BridgeError::InvalidSpec(format!(
+            "{field} must have a non-empty host without userinfo"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct CachedInstallationToken {
+    owner: String,
+    token: RedactedToken,
+    expires_at_epoch_secs: u64,
+    last_used_seq: u64,
+}
+
+/// Bounded, expiry-aware installation token cache guarded by a fail-closed `OwnerPolicy`.
+#[derive(Debug, Clone)]
+pub struct InstallationTokenCache {
+    policy: OwnerPolicy,
+    max_entries: usize,
+    refresh_margin_secs: u64,
+    seq: u64,
+    entries: BTreeMap<u64, CachedInstallationToken>,
+}
+
+impl InstallationTokenCache {
+    /// Creates a cache with an explicit maximum entry cap and proactive refresh margin.
+    pub fn new(
+        policy: OwnerPolicy,
+        max_entries: usize,
+        refresh_margin_secs: u64,
+    ) -> BridgeResult<Self> {
+        if max_entries == 0 {
+            return Err(BridgeError::InvalidSpec(
+                "installation token cache max_entries must be > 0".to_string(),
+            ));
+        }
+        Ok(Self {
+            policy,
+            max_entries,
+            refresh_margin_secs,
+            seq: 0,
+            entries: BTreeMap::new(),
+        })
+    }
+
+    /// Creates a cache using `DEFAULT_REFRESH_MARGIN_SECS` (120 seconds).
+    pub fn with_default_margin(policy: OwnerPolicy, max_entries: usize) -> BridgeResult<Self> {
+        Self::new(policy, max_entries, DEFAULT_REFRESH_MARGIN_SECS)
+    }
+
+    /// Inserts a redacted installation token after enforcing `OwnerPolicy` and expiry bounds.
+    pub fn insert(
+        &mut self,
+        installation_id: u64,
+        owner: &str,
+        token: RedactedToken,
+        expires_at_epoch_secs: u64,
+        now_epoch_secs: u64,
+    ) -> BridgeResult<()> {
+        if installation_id == 0 {
+            return Err(BridgeError::InvalidSpec(
+                "installation_id must be greater than zero".to_string(),
+            ));
+        }
+        self.check_owner(owner)?;
+        if self.is_stale(expires_at_epoch_secs, now_epoch_secs) {
+            return Err(BridgeError::InvalidToken(
+                "installation token is expired or within proactive refresh margin".to_string(),
+            ));
+        }
+        self.evict_stale(now_epoch_secs);
+        if !self.entries.contains_key(&installation_id) && self.entries.len() >= self.max_entries {
+            if let Some(lru_id) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_seq)
+                .map(|(&id, _)| id)
+            {
+                self.entries.remove(&lru_id);
+            }
+        }
+        self.seq = self.seq.saturating_add(1);
+        self.entries.insert(
+            installation_id,
+            CachedInstallationToken {
+                owner: owner.trim().to_ascii_lowercase(),
+                token,
+                expires_at_epoch_secs,
+                last_used_seq: self.seq,
+            },
+        );
+        Ok(())
+    }
+
+    /// Retrieves a fresh installation token if present and outside the refresh margin.
+    /// Evicts stale entries on access and rejects unauthorized or mismatched owners.
+    pub fn get(
+        &mut self,
+        installation_id: u64,
+        owner: &str,
+        now_epoch_secs: u64,
+    ) -> BridgeResult<Option<RedactedToken>> {
+        self.check_owner(owner)?;
+        let norm = owner.trim().to_ascii_lowercase();
+        let stale = match self.entries.get(&installation_id) {
+            None => return Ok(None),
+            Some(entry) if entry.owner != norm => {
+                return Err(BridgeError::OwnerDenied {
+                    owner: owner.to_string(),
+                    reason: "installation owner mismatch".to_string(),
+                });
+            }
+            Some(entry) => self.is_stale(entry.expires_at_epoch_secs, now_epoch_secs),
+        };
+        if stale {
+            self.entries.remove(&installation_id);
+            return Ok(None);
+        }
+        self.seq = self.seq.saturating_add(1);
+        if let Some(entry) = self.entries.get_mut(&installation_id) {
+            entry.last_used_seq = self.seq;
+            return Ok(Some(entry.token.clone()));
+        }
+        Ok(None)
+    }
+
+    /// Removes all entries that are expired or inside the proactive refresh margin.
+    pub fn evict_stale(&mut self, now_epoch_secs: u64) -> usize {
+        let margin = self.refresh_margin_secs;
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, e| now_epoch_secs < e.expires_at_epoch_secs.saturating_sub(margin));
+        before - self.entries.len()
+    }
+
+    /// Number of currently cached installation tokens.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no installation tokens are cached.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Active proactive refresh margin in seconds.
+    pub fn refresh_margin_secs(&self) -> u64 {
+        self.refresh_margin_secs
+    }
+
+    fn is_stale(&self, expires_at_epoch_secs: u64, now_epoch_secs: u64) -> bool {
+        now_epoch_secs >= expires_at_epoch_secs.saturating_sub(self.refresh_margin_secs)
+    }
+
+    fn check_owner(&self, owner: &str) -> BridgeResult<()> {
+        if !self.policy.is_allowed(owner) {
+            return Err(BridgeError::OwnerDenied {
+                owner: owner.to_string(),
+                reason: "not permitted by installation token cache policy".to_string(),
+            });
+        }
+        Ok(())
+    }
 }
