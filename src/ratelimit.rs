@@ -211,6 +211,11 @@ impl RateLimitGovernor {
         }
 
         self.in_flight += 1;
+        if let (Some(rem), Some(reset_ms)) = (self.primary_remaining, self.primary_reset_ms) {
+            if now_ms < reset_ms {
+                self.primary_remaining = Some(rem.saturating_sub(1));
+            }
+        }
         if method.is_mutation() {
             self.last_mutation_ms = Some(now_ms);
         }
@@ -223,16 +228,42 @@ impl RateLimitGovernor {
     }
 
     /// Updates primary and secondary rate-limit state from response headers.
+    ///
+    /// Ignores responses from older reset windows and retains the lowest remaining
+    /// quota within the same reset window so out-of-order responses cannot restore
+    /// exhausted budget.
     pub fn record_response_headers(&mut self, now_ms: u64, headers: RateLimitHeaders) {
-        if let Some(limit) = headers.limit {
-            self.primary_limit = Some(limit);
+        let incoming_reset_ms = headers.reset_epoch_secs.map(|s| s.saturating_mul(1_000));
+        let stale_window = matches!(
+            (self.primary_reset_ms, incoming_reset_ms),
+            (Some(curr), Some(inc)) if inc < curr
+        );
+
+        if !stale_window {
+            let newer_window = match (self.primary_reset_ms, incoming_reset_ms) {
+                (Some(curr), Some(inc)) => inc > curr,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+
+            if let Some(limit) = headers.limit {
+                self.primary_limit = Some(limit);
+            }
+            if let Some(reset_ms) = incoming_reset_ms {
+                self.primary_reset_ms = Some(reset_ms);
+            }
+            if let Some(remaining) = headers.remaining {
+                self.primary_remaining = if newer_window {
+                    Some(remaining)
+                } else {
+                    Some(match self.primary_remaining {
+                        Some(curr) => curr.min(remaining),
+                        None => remaining,
+                    })
+                };
+            }
         }
-        if let Some(remaining) = headers.remaining {
-            self.primary_remaining = Some(remaining);
-        }
-        if let Some(reset_secs) = headers.reset_epoch_secs {
-            self.primary_reset_ms = Some(reset_secs.saturating_mul(1_000));
-        }
+
         if let Some(retry_secs) = headers.retry_after_secs {
             let until = now_ms.saturating_add(retry_secs.saturating_mul(1_000));
             if until > self.retry_after_until_ms {
@@ -265,8 +296,8 @@ impl RateLimitGovernor {
 /// Deterministic capped exponential backoff (`base * 2^attempt`, capped at `max_ms`,
 /// plus a deterministic `[0, 25%]` jitter derived from `(seed, attempt)`).
 pub fn deterministic_backoff_ms(attempt: u32, base_ms: u64, max_ms: u64, seed: u64) -> u64 {
-    let shift = attempt.min(30);
-    let exp = base_ms.saturating_mul(1u64 << shift).min(max_ms);
+    let factor = 1u64.checked_shl(attempt).unwrap_or(u64::MAX);
+    let exp = base_ms.saturating_mul(factor).min(max_ms);
     let jitter_span = exp / 4;
     if jitter_span == 0 {
         return exp;
@@ -401,5 +432,81 @@ mod tests {
 
         let capped = deterministic_backoff_ms(20, 500, 10_000, 42);
         assert_eq!(capped, 10_000);
+    }
+
+    #[test]
+    fn concurrent_admissions_reserve_primary_quota_and_ignore_out_of_order_headers() {
+        let mut gov = RateLimitGovernor::new(RateLimitConfig {
+            reserve_floor: 100,
+            max_concurrent: 4,
+            ..RateLimitConfig::default()
+        })
+        .unwrap();
+
+        gov.record_response_headers(
+            1_000,
+            RateLimitHeaders {
+                limit: Some(5000),
+                remaining: Some(101),
+                reset_epoch_secs: Some(60),
+                retry_after_secs: None,
+            },
+        );
+
+        // First request consumes the 101st unit; second concurrent request hits reserve floor.
+        assert_eq!(
+            gov.plan_request(HttpMethod::Get, 1_000),
+            ScheduleDecision::Proceed
+        );
+        assert_eq!(
+            gov.plan_request(HttpMethod::Get, 1_000),
+            ScheduleDecision::Wait {
+                wait_ms: 59_000,
+                reason: WaitReason::PrimaryReserveFloor,
+            }
+        );
+
+        // Out-of-order response from the same window with higher remaining cannot restore quota.
+        gov.record_response_headers(
+            1_100,
+            RateLimitHeaders {
+                remaining: Some(150),
+                reset_epoch_secs: Some(60),
+                ..RateLimitHeaders::default()
+            },
+        );
+        assert_eq!(
+            gov.plan_request(HttpMethod::Get, 1_100),
+            ScheduleDecision::Wait {
+                wait_ms: 58_900,
+                reason: WaitReason::PrimaryReserveFloor,
+            }
+        );
+
+        // Older reset window is ignored completely.
+        gov.record_response_headers(
+            1_200,
+            RateLimitHeaders {
+                remaining: Some(4999),
+                reset_epoch_secs: Some(30),
+                ..RateLimitHeaders::default()
+            },
+        );
+        assert_eq!(
+            gov.plan_request(HttpMethod::Get, 1_200),
+            ScheduleDecision::Wait {
+                wait_ms: 58_800,
+                reason: WaitReason::PrimaryReserveFloor,
+            }
+        );
+    }
+
+    #[test]
+    fn backoff_scales_past_attempt_30_with_large_ceilings() {
+        let big_cap = 1u64 << 40;
+        let b31 = deterministic_backoff_ms(31, 1, big_cap, 7);
+        assert!(b31 >= (1u64 << 31));
+        assert!(b31 <= big_cap);
+        assert_eq!(deterministic_backoff_ms(64, 1, big_cap, 7), big_cap);
     }
 }
