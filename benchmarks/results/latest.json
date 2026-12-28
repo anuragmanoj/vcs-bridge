@@ -6,28 +6,28 @@
   "rust": {
     "etag_304_hits": 33291,
     "links_parsed": 50000,
-    "ops_ms": 49.427,
+    "ops_ms": 50.321,
     "ops_total": 50000,
-    "rl_proceed": 50000,
-    "rl_wait": 0,
+    "rl_proceed": 45000,
+    "rl_wait": 5000,
     "webhook_checksum": "a7f2476fdd9eaa63",
-    "webhook_ms": 30.088,
+    "webhook_ms": 28.022,
     "webhooks_verified": 10000
   },
   "python": {
     "webhooks_verified": 10000,
     "webhook_checksum": "a7f2476fdd9eaa63",
-    "webhook_ms": 24.345,
+    "webhook_ms": 24.541,
     "ops_total": 50000,
     "etag_304_hits": 33291,
     "links_parsed": 50000,
-    "rl_proceed": 50000,
-    "rl_wait": 0,
-    "ops_ms": 570.506
+    "rl_proceed": 45000,
+    "rl_wait": 5000,
+    "ops_ms": 572.579
   },
   "speedup": {
-    "webhook_x": 0.81,
-    "ops_x": 11.54,
-    "total_x": 7.48
+    "webhook_x": 0.88,
+    "ops_x": 11.38,
+    "total_x": 7.62
   }
 }

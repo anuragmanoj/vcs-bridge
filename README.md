@@ -14,8 +14,8 @@ Exact parity verified (`webhook_checksum = a7f2476fdd9eaa63`):
 
 | Workload | Rust CLI (ms) | Python stdlib (ms) | Speedup |
 |---|---:|---:|---:|
-| 10,000 HMAC-SHA256 webhook verifications | 30.09 | 24.34 | 0.81x |
-| 50,000 ETag + Link + rate-limit ops | 49.43 | 570.51 | 11.54x |
+| 10,000 HMAC-SHA256 webhook verifications | 28.02 | 24.54 | 0.88x |
+| 50,000 ETag + Link + rate-limit ops | 50.32 | 572.58 | 11.38x |
 
 Full results: [`benchmarks/results/latest.md`](benchmarks/results/latest.md) and [`benchmarks/results/latest.json`](benchmarks/results/latest.json).
 

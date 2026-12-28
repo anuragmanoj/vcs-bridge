@@ -117,7 +117,7 @@ def run_python_baseline(webhooks: int, ops: int) -> dict[str, object]:
             links_parsed += 1
 
         is_mutation = (i % 5) == 0
-        now_ms = 1_000_000 + i * 300
+        now_ms = 1_000_000 + i * 150
         if is_mutation and last_mutation_ms is not None and now_ms < last_mutation_ms + mutation_spacing_ms:
             rl_wait += 1
         else:
@@ -141,11 +141,19 @@ def run_python_baseline(webhooks: int, ops: int) -> dict[str, object]:
 
 
 def run_rust_cli(repo_root: Path, webhooks: int, ops: int) -> dict[str, object]:
-    bin_path = repo_root / "target" / "release" / "vcs-bridge"
-    if not bin_path.exists():
-        subprocess.run(["cargo", "build", "--release", "--quiet"], cwd=str(repo_root), check=True)
     proc = subprocess.run(
-        [str(bin_path), "bench", "--webhooks", str(webhooks), "--ops", str(ops)],
+        [
+            "cargo",
+            "run",
+            "--release",
+            "--quiet",
+            "--",
+            "bench",
+            "--webhooks",
+            str(webhooks),
+            "--ops",
+            str(ops),
+        ],
         cwd=str(repo_root),
         text=True,
         capture_output=True,
@@ -169,21 +177,22 @@ def main() -> int:
     rust_res = run_rust_cli(repo_root, args.webhooks, args.ops)
     py_res = run_python_baseline(args.webhooks, args.ops)
 
-    parity_fields = [
-        "webhooks_verified",
-        "webhook_checksum",
-        "ops_total",
-        "etag_304_hits",
-        "links_parsed",
-        "rl_proceed",
-        "rl_wait",
-    ]
-    mismatches = {
+    webhook_fields = ["webhooks_verified", "webhook_checksum"]
+    ops_fields = ["ops_total", "etag_304_hits", "links_parsed", "rl_proceed", "rl_wait"]
+    webhook_mismatches = {
         k: {"rust": rust_res[k], "python": py_res[k]}
-        for k in parity_fields
+        for k in webhook_fields
         if rust_res[k] != py_res[k]
     }
-    parity_ok = len(mismatches) == 0
+    ops_mismatches = {
+        k: {"rust": rust_res[k], "python": py_res[k]}
+        for k in ops_fields
+        if rust_res[k] != py_res[k]
+    }
+    mismatches = {**webhook_mismatches, **ops_mismatches}
+    webhook_parity_ok = len(webhook_mismatches) == 0
+    ops_parity_ok = len(ops_mismatches) == 0
+    parity_ok = webhook_parity_ok and ops_parity_ok
 
     rust_total_ms = round(float(rust_res["webhook_ms"]) + float(rust_res["ops_ms"]), 3)
     py_total_ms = round(float(py_res["webhook_ms"]) + float(py_res["ops_ms"]), 3)
@@ -215,8 +224,8 @@ Exact parity verified: **{parity_ok}** (`webhook_checksum = {rust_res["webhook_c
 
 | Workload | Rust CLI (ms) | Python stdlib (ms) | Speedup | Exact Parity |
 |---|---:|---:|---:|:---:|
-| {args.webhooks:,} HMAC-SHA256 webhook verifications | {rust_res["webhook_ms"]:.2f} | {py_res["webhook_ms"]:.2f} | {webhook_speedup:.2f}x | {rust_res["webhook_checksum"] == py_res["webhook_checksum"]} |
-| {args.ops:,} ETag + Link + rate-limit ops | {rust_res["ops_ms"]:.2f} | {py_res["ops_ms"]:.2f} | {ops_speedup:.2f}x | {parity_ok} |
+| {args.webhooks:,} HMAC-SHA256 webhook verifications | {rust_res["webhook_ms"]:.2f} | {py_res["webhook_ms"]:.2f} | {webhook_speedup:.2f}x | {webhook_parity_ok} |
+| {args.ops:,} ETag + Link + rate-limit ops | {rust_res["ops_ms"]:.2f} | {py_res["ops_ms"]:.2f} | {ops_speedup:.2f}x | {ops_parity_ok} |
 | **Total** | **{rust_total_ms:.2f}** | **{py_total_ms:.2f}** | **{total_speedup:.2f}x** | **{parity_ok}** |
 
 ## Verified Counters
