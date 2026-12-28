@@ -1,0 +1,4 @@
+title = "repository secret scan config"
+
+[extend]
+useDefault = true
