@@ -1,0 +1,48 @@
+{
+  "repo": "anuragmanoj/vcs-bridge",
+  "version": 1,
+  "passes": false,
+  "safety_invariants": [
+    "#![forbid(unsafe_code)] enforced across library and CLI binary",
+    "zero external crates in Cargo.toml ([dependencies] empty, Rust 2021)",
+    "RedactedToken always formats as [REDACTED] in Debug and Display",
+    "OwnerPolicy is fail-closed: denylist overrides allowlist and unknown owners are rejected",
+    "pure-std FIPS 180-4 SHA-256 and RFC 2104 HMAC-SHA256 verified against NIST and RFC 4231 test vectors with constant-time comparison and bounded replay cache",
+    "RFC 8288 Link pagination enforces HTTPS-only, exact origin match, max page cap, and cycle detection",
+    "primary + secondary GitHub REST rate-limit governor enforces reserve floor, >= 1000 ms mutation spacing, concurrency cap, and deterministic backoff",
+    "exact output parity between Rust CLI and pure-Python stdlib baseline on 10,000 webhook verifications and 50,000 ETag/Link/rate-limit operations"
+  ],
+  "verify_cmd": "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --release && python3 benchmarks/bench.py --verify",
+  "milestones": [
+    {
+      "issue": 1,
+      "name": "VcsProvider trait, redacted SecretToken, and owner-allowlist scope guard",
+      "passes": false
+    },
+    {
+      "issue": 2,
+      "name": "Pure-std FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA256, and constant-time webhook verifier",
+      "passes": false
+    },
+    {
+      "issue": 3,
+      "name": "Conditional ETag / If-None-Match cache and safe Link-header paginator",
+      "passes": false
+    },
+    {
+      "issue": 4,
+      "name": "Primary + secondary GitHub REST rate-limit governor and retry scheduler",
+      "passes": false
+    },
+    {
+      "issue": 5,
+      "name": "Zero-dep JSON CLI, Python stdlib transport adapter, and adversarial stress suite",
+      "passes": false
+    },
+    {
+      "issue": 6,
+      "name": "Pure-Python baseline parity benchmark, FUTURE-KALKI-VCS roadmap, and contract pass",
+      "passes": false
+    }
+  ]
+}
