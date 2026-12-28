@@ -1,0 +1,33 @@
+{
+  "webhooks": 10000,
+  "ops": 50000,
+  "parity_ok": true,
+  "mismatches": {},
+  "rust": {
+    "etag_304_hits": 33291,
+    "links_parsed": 50000,
+    "ops_ms": 49.427,
+    "ops_total": 50000,
+    "rl_proceed": 50000,
+    "rl_wait": 0,
+    "webhook_checksum": "a7f2476fdd9eaa63",
+    "webhook_ms": 30.088,
+    "webhooks_verified": 10000
+  },
+  "python": {
+    "webhooks_verified": 10000,
+    "webhook_checksum": "a7f2476fdd9eaa63",
+    "webhook_ms": 24.345,
+    "ops_total": 50000,
+    "etag_304_hits": 33291,
+    "links_parsed": 50000,
+    "rl_proceed": 50000,
+    "rl_wait": 0,
+    "ops_ms": 570.506
+  },
+  "speedup": {
+    "webhook_x": 0.81,
+    "ops_x": 11.54,
+    "total_x": 7.48
+  }
+}
