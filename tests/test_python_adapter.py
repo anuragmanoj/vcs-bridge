@@ -33,8 +33,9 @@ class TestPythonAppAuthHelpers(unittest.TestCase):
         self.assertEqual(parts[0], "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9")
         self.assertNotIn("=", parts[2])
 
-        with self.assertRaises(BridgeTransportError):
-            assemble_jwt("invalid-no-dot", lambda _: b"x")
+        for bad in ("invalid-no-dot", "abc=.def", "abc .def", "abc\n.def"):
+            with self.assertRaises(BridgeTransportError):
+                assemble_jwt(bad, lambda _: b"x")
         with self.assertRaises(BridgeTransportError):
             assemble_jwt(signing_input, lambda _: b"")
 
@@ -76,8 +77,12 @@ class TestPythonAppAuthHelpers(unittest.TestCase):
     def test_installation_token_cache_expiry_and_policy(self) -> None:
         self.assertFalse(token_needs_refresh(1500, 1379, 120))
         self.assertTrue(token_needs_refresh(1500, 1380, 120))
+        with self.assertRaises(BridgeTransportError):
+            token_needs_refresh(100, 101, -10)
 
         policy = OwnerPolicy(allowlist=["anuragmanoj"], denylist=["blocked"])
+        with self.assertRaises(BridgeTransportError):
+            InstallationTokenCache(policy, max_entries=2, refresh_margin_secs=-10)
         cache = InstallationTokenCache(policy, max_entries=2, refresh_margin_secs=120)
         tok = RedactedToken("ghs_fake_py_token_0001")
         self.assertEqual(str(tok), "[REDACTED]")

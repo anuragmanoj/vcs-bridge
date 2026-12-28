@@ -22,6 +22,7 @@ DEFAULT_API_ORIGIN = "https://api.github.com"
 
 _OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,99}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+_JWT_SIGNING_INPUT_RE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
 
 
 class BridgeTransportError(RuntimeError):
@@ -191,8 +192,7 @@ def base64url_encode(data: bytes) -> str:
 
 def assemble_jwt(signing_input: str, signer: Callable[[bytes], bytes]) -> str:
     """Signs a validated `header.payload` signing input using an injectable signer."""
-    parts = signing_input.split(".")
-    if len(parts) != 2 or not all(parts) or not signing_input.isascii():
+    if not _JWT_SIGNING_INPUT_RE.fullmatch(signing_input):
         raise BridgeTransportError("invalid JWT signing input")
     sig = signer(signing_input.encode("ascii"))
     if not sig:
@@ -204,6 +204,7 @@ def sign_rs256_openssl(
     signing_input: str,
     private_key_pem: bytes,
     openssl_bin: str = "openssl",
+    timeout_s: float = 10.0,
 ) -> str:
     """Signs a GitHub App JWT signing input with RS256 via the system OpenSSL CLI."""
     if not private_key_pem:
@@ -215,12 +216,16 @@ def sign_rs256_openssl(
             os.chmod(key_path, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(private_key_pem)
-            proc = subprocess.run(
-                [openssl_bin, "dgst", "-sha256", "-sign", key_path],
-                input=payload,
-                capture_output=True,
-                check=False,
-            )
+            try:
+                proc = subprocess.run(
+                    [openssl_bin, "dgst", "-sha256", "-sign", key_path, "-passin", "pass:"],
+                    input=payload,
+                    capture_output=True,
+                    timeout=timeout_s,
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                raise BridgeTransportError(f"openssl RS256 signing failed: {exc}") from exc
             if proc.returncode != 0 or not proc.stdout:
                 err = proc.stderr.decode("utf-8", errors="replace").strip()
                 raise BridgeTransportError(f"openssl RS256 signing failed: {err}")
@@ -240,6 +245,8 @@ def token_needs_refresh(
     refresh_margin_secs: int = 120,
 ) -> bool:
     """Returns True when an installation token is expired or inside the refresh margin."""
+    if refresh_margin_secs < 0:
+        raise BridgeTransportError("refresh_margin_secs must be >= 0")
     return now_epoch_secs >= max(0, expires_at_epoch_secs - refresh_margin_secs)
 
 
@@ -254,6 +261,8 @@ class InstallationTokenCache:
     ) -> None:
         if max_entries <= 0:
             raise BridgeTransportError("max_entries must be > 0")
+        if refresh_margin_secs < 0:
+            raise BridgeTransportError("refresh_margin_secs must be >= 0")
         self._policy = policy
         self._max_entries = max_entries
         self._refresh_margin_secs = refresh_margin_secs
