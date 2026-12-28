@@ -394,3 +394,127 @@ pub fn verify_github_webhook_with_replay(
     verify_github_webhook(signature_header, secret, body)?;
     replay_cache.check_and_record(delivery_id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nist_sha256_standard_vectors() {
+        assert_eq!(
+            hex_encode(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_encode(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex_encode(&sha256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            hex_encode(&sha256(
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+            )),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        );
+    }
+
+    #[test]
+    fn sha256_streaming_matches_one_shot() {
+        let payload = b"the quick brown fox jumps over the lazy dog repeatedly for chunking";
+        let expected = sha256(payload);
+        let mut hasher = Sha256::new();
+        for chunk in payload.chunks(7) {
+            hasher.update(chunk);
+        }
+        assert_eq!(hasher.finalize(), expected);
+    }
+
+    #[test]
+    fn rfc4231_hmac_sha256_test_vectors() {
+        // Test Case 1
+        let k1 = [0x0bu8; 20];
+        assert_eq!(
+            hex_encode(&hmac_sha256(&k1, b"Hi There")),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+
+        // Test Case 2
+        assert_eq!(
+            hex_encode(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        // Test Case 3
+        let k3 = [0xaau8; 20];
+        let d3 = [0xddu8; 50];
+        assert_eq!(
+            hex_encode(&hmac_sha256(&k3, &d3)),
+            "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+        );
+
+        // Test Case 4
+        let k4: Vec<u8> = (0x01u8..=0x19u8).collect();
+        let d4 = [0xcdu8; 50];
+        assert_eq!(
+            hex_encode(&hmac_sha256(&k4, &d4)),
+            "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
+        );
+
+        // Test Case 6 (key > 64 bytes)
+        let k6 = [0xaau8; 131];
+        assert_eq!(
+            hex_encode(&hmac_sha256(
+                &k6,
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            )),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+
+        // Test Case 7 (key > 64 bytes, long message)
+        assert_eq!(
+            hex_encode(&hmac_sha256(
+                &k6,
+                b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."
+            )),
+            "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
+        );
+    }
+
+    #[test]
+    fn github_webhook_verification_and_replay_protection() {
+        let secret = b"It's a Secret to Everybody";
+        let body = b"Hello, World!";
+        let expected_sig =
+            "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+
+        assert_eq!(sign_github_webhook(secret, body), expected_sig);
+        assert!(verify_github_webhook(expected_sig, secret, body).is_ok());
+        assert!(verify_github_webhook(expected_sig, secret, b"tampered").is_err());
+        assert!(verify_github_webhook("sha1=deadbeef", secret, body).is_err());
+        assert!(verify_github_webhook("sha256=zzzz", secret, body).is_err());
+
+        let mut cache = ReplayCache::new(2);
+        assert!(verify_github_webhook_with_replay(
+            expected_sig,
+            "delivery-1",
+            secret,
+            body,
+            &mut cache
+        )
+        .is_ok());
+        assert!(matches!(
+            verify_github_webhook_with_replay(expected_sig, "delivery-1", secret, body, &mut cache),
+            Err(BridgeError::ReplayDetected(_))
+        ));
+        assert!(cache.check_and_record("delivery-2").is_ok());
+        assert!(cache.check_and_record("delivery-3").is_ok());
+        assert_eq!(cache.len(), 2);
+        // delivery-1 was evicted when delivery-3 entered
+        assert!(cache.check_and_record("delivery-1").is_ok());
+    }
+}
