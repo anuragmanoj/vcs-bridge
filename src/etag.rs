@@ -189,3 +189,82 @@ impl EtagCache {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn etag_cache_builds_conditional_headers_and_handles_304() {
+        let mut cache = EtagCache::new(4, 1024).unwrap();
+        assert!(cache.conditional_headers("/repos/a/b").is_empty());
+
+        let outcome = cache
+            .handle_response(
+                "/repos/a/b",
+                200,
+                Some("W/\"abc123\"".to_string()),
+                Some("Wed, 21 Oct 2026 07:28:00 GMT".to_string()),
+                b"{\"id\":1}".to_vec(),
+            )
+            .unwrap();
+        assert!(matches!(outcome, CacheOutcome::Stored { .. }));
+
+        let headers = cache.conditional_headers("/repos/a/b");
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers[0], ("If-None-Match", "W/\"abc123\"".to_string()));
+        assert_eq!(
+            headers[1],
+            (
+                "If-Modified-Since",
+                "Wed, 21 Oct 2026 07:28:00 GMT".to_string()
+            )
+        );
+
+        let hit = cache
+            .handle_response("/repos/a/b", 304, None, None, Vec::new())
+            .unwrap();
+        assert_eq!(
+            hit,
+            CacheOutcome::NotModifiedHit {
+                body: b"{\"id\":1}".to_vec(),
+                quota_saved: true,
+            }
+        );
+
+        let stats = cache.stats();
+        assert_eq!(stats.hits_304, 1);
+        assert_eq!(stats.misses, 1);
+        assert!((stats.hit_ratio() - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn etag_cache_enforces_entry_and_byte_bounds() {
+        assert!(EtagCache::new(0, 100).is_err());
+        assert!(EtagCache::new(10, 0).is_err());
+
+        let mut cache = EtagCache::new(2, 10).unwrap();
+        cache
+            .handle_response("k1", 200, Some("\"1\"".into()), None, b"12345".to_vec())
+            .unwrap();
+        cache
+            .handle_response("k2", 200, Some("\"2\"".into()), None, b"12345".to_vec())
+            .unwrap();
+        assert_eq!(cache.stats().total_bytes, 10);
+
+        // Inserting 6 bytes forces eviction of k1 (and k2 if needed) to stay <= 10 bytes.
+        cache
+            .handle_response("k3", 200, Some("\"3\"".into()), None, b"123456".to_vec())
+            .unwrap();
+        assert!(cache.stats().total_bytes <= 10);
+        assert!(cache.get("k1").is_none());
+        assert!(cache.get("k3").is_some());
+
+        // Oversized payload is bypassed without evicting valid entries.
+        let bypass = cache
+            .handle_response("big", 200, Some("\"b\"".into()), None, vec![0u8; 32])
+            .unwrap();
+        assert!(matches!(bypass, CacheOutcome::Bypassed { .. }));
+        assert!(cache.get("k3").is_some());
+    }
+}

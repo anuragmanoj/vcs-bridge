@@ -273,3 +273,74 @@ impl Paginator {
         self.pages_fetched
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_github_link_header_with_same_origin() {
+        let hdr = concat!(
+            "<https://api.github.com/repositories/1/issues?page=2&per_page=100>; rel=\"next\", ",
+            "<https://api.github.com/repositories/1/issues?page=5&per_page=100>; rel=\"last\""
+        );
+        let parsed = parse_link_header(hdr, "https://api.github.com:443").unwrap();
+        assert_eq!(
+            parsed.next.as_deref(),
+            Some("https://api.github.com/repositories/1/issues?page=2&per_page=100")
+        );
+        assert_eq!(
+            parsed.last.as_deref(),
+            Some("https://api.github.com/repositories/1/issues?page=5&per_page=100")
+        );
+    }
+
+    #[test]
+    fn rejects_http_cross_origin_and_userinfo_links() {
+        let http_hdr = "<http://api.github.com/issues?page=2>; rel=\"next\"";
+        assert!(matches!(
+            parse_link_header(http_hdr, "https://api.github.com"),
+            Err(BridgeError::InvalidLinkHeader(_))
+        ));
+
+        let evil_hdr = "<https://evil.example.com/issues?page=2>; rel=\"next\"";
+        assert!(matches!(
+            parse_link_header(evil_hdr, "https://api.github.com"),
+            Err(BridgeError::CrossOriginLink { .. })
+        ));
+
+        let userinfo_hdr = "<https://api.github.com@evil.example.com/p2>; rel=\"next\"";
+        assert!(matches!(
+            parse_link_header(userinfo_hdr, "https://api.github.com"),
+            Err(BridgeError::InvalidLinkHeader(_))
+        ));
+    }
+
+    #[test]
+    fn paginator_enforces_cycle_detection_and_max_page_cap() {
+        let mut paginator = Paginator::new("https://api.github.com", 2).unwrap();
+        let p1 = "https://api.github.com/issues?page=1";
+        let p2 = "https://api.github.com/issues?page=2";
+        let p3 = "https://api.github.com/issues?page=3";
+
+        let next = paginator
+            .advance(p1, Some(&format!("<{p2}>; rel=\"next\"")))
+            .unwrap();
+        assert_eq!(next.as_deref(), Some(p2));
+
+        // Reaching page 2 with a link to page 3 exceeds max_pages=2.
+        assert!(matches!(
+            paginator.advance(p2, Some(&format!("<{p3}>; rel=\"next\""))),
+            Err(BridgeError::PaginationLimitExceeded(2))
+        ));
+
+        // Cycle back to p1 is rejected.
+        let mut cyc = Paginator::new("https://api.github.com", 5).unwrap();
+        cyc.advance(p1, Some(&format!("<{p2}>; rel=\"next\"")))
+            .unwrap();
+        assert!(matches!(
+            cyc.advance(p2, Some(&format!("<{p1}>; rel=\"next\""))),
+            Err(BridgeError::PaginationCycleDetected(_))
+        ));
+    }
+}
