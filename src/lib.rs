@@ -4,6 +4,7 @@
 pub mod crypto;
 pub mod error;
 pub mod etag;
+pub mod json;
 pub mod pagination;
 pub mod ratelimit;
 pub mod types;
